@@ -1,0 +1,98 @@
+name: Upstream synchronization
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 7 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Anabol1ks/Wireless-Device-Battery-Monitor' && github.ref == 'refs/heads/island-topbar'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.sync.outputs.tag }}
+      sha: ${{ steps.sync.outputs.sha }}
+      pending: ${{ steps.sync.outputs.pending }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: false
+      - name: Mirror upstream main and track the latest stable release
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main island-topbar
+          git fetch --no-tags https://github.com/ferloom/Wireless-Device-Battery-Monitor.git +refs/heads/main:refs/remotes/upstream/main
+          git merge-base --is-ancestor origin/main upstream/main || { echo "::error::Fork main diverged; refusing to overwrite"; exit 1; }
+          git push origin refs/remotes/upstream/main:refs/heads/main
+          tag="$(gh api repos/ferloom/Wireless-Device-Battery-Monitor/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "::error::Unexpected upstream release tag"; exit 1; }
+          git fetch --no-tags https://github.com/ferloom/Wireless-Device-Battery-Monitor.git "refs/tags/$tag:refs/upstream/stable"
+          sha="$(git rev-parse 'refs/upstream/stable^{commit}')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream main: $(git rev-parse upstream/main)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Latest stable upstream: $tag ($sha)" >> "$GITHUB_STEP_SUMMARY"
+          if git merge-base --is-ancestor "$sha" origin/island-topbar; then
+            echo 'pending=false' >> "$GITHUB_OUTPUT"
+            echo 'The latest stable upstream release is already integrated.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="upstream-sync/$tag"
+          current="$(git ls-remote origin "refs/heads/$branch" | cut -f1)"
+          if [[ -n "$current" && "$current" != "$sha" ]]; then
+            echo "::error::Candidate branch differs from upstream release; refusing to overwrite"
+            exit 1
+          fi
+          if [[ -z "$current" ]]; then
+            git push origin "$sha:refs/heads/$branch"
+          fi
+          echo 'pending=true' >> "$GITHUB_OUTPUT"
+          echo "New stable release available: review [the comparison](https://github.com/$GITHUB_REPOSITORY/compare/island-topbar...$branch?expand=1)." >> "$GITHUB_STEP_SUMMARY"
+          echo 'No integration branch or release was modified.' >> "$GITHUB_STEP_SUMMARY"
+  candidate-tests:
+    needs: sync
+    if: needs.sync.outputs.pending == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: island-topbar
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test a temporary integration
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ needs.sync.outputs.sha }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/ferloom/Wireless-Device-Battery-Monitor.git "refs/tags/$UPSTREAM_TAG:refs/upstream/stable"
+          test "$(git rev-parse 'refs/upstream/stable^{commit}')" = "$UPSTREAM_SHA"
+          git -c user.name=upstream-sync -c user.email=upstream-sync@users.noreply.github.com merge --no-commit --no-ff "$UPSTREAM_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build candidate
+        shell: pwsh
+        run: |
+          cargo test --release --locked --lib --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:BH_PAYLOAD_DIR = Join-Path $PWD 'target\release'
+          cargo test --release --locked --manifest-path installer/Cargo.toml
+          exit $LASTEXITCODE
