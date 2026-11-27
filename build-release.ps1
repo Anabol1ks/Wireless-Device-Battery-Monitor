@@ -1,4 +1,4 @@
-﻿# Builds BatteryHub and writes the release files (the only files users download) to release\:
+# Builds BatteryHub and writes the release files (the only files users download) to release\:
 #   release\BatteryHub-Taskbar-Setup-v1.0.exe
 #   release\SHA256SUMS.txt
 # cargo prints progress on stderr, so failures are detected through exit codes.
@@ -37,7 +37,7 @@ Get-ChildItem release\*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.Fu
 # built with release-signing.pub refuse updates whose checksums are not signed with this key.
 if (Test-Path release-signing.pub) {
     Add-Type -AssemblyName System.Core
-    $key = [System.Security.Cryptography.CngKey]::Open('BatteryHub Release Signing')
+    $key = [System.Security.Cryptography.CngKey]::Open('BatteryHub Island Fork Release Signing')
     $ecdsa = New-Object System.Security.Cryptography.ECDsaCng $key
     $ecdsa.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
     $sums = [IO.File]::ReadAllBytes((Resolve-Path release\SHA256SUMS.txt))

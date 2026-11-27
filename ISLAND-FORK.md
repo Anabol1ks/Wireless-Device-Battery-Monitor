@@ -1,0 +1,18 @@
+# BatteryHub Island fork
+
+Upstream: https://github.com/ferloom/Wireless-Device-Battery-Monitor (GPL-3.0-or-later).
+Keep main aligned with upstream; island-topbar is the fork's integration branch.
+
+## Top bar
+Right-click BatteryHub > Widget > Display location > Top bar - left/right.
+The new standalone, non-activating layered window uses the reserved primary-monitor work area, keeps the middle third free, and supports DPI-scaled edge margin and optional fullscreen hiding. If no suitable top band is available or the widget does not fit, it hides and exposes a recovery menu through the notification area. Existing taskbar and notification-area modes remain available. Top bar is primary-monitor only in this release. BH_TOPBAR_PREVIEW=left or right previews the mode for a single process if no explicit mode is stored.
+
+## Releases and updates
+- Version 1.9.1 is the first fork build, based on upstream 1.9.
+- The application's updater accepts release assets exclusively from Anabol1ks/Wireless-Device-Battery-Monitor. Device support requests still go upstream.
+- Existing manual check, startup automatic check, silent update, installer restart and settings/history handling remain unchanged.
+- Review each upstream update on an integration branch, merge after tests, bump VERSION to a strictly newer numeric dotted version, then build on Windows and run the visual smoke test.
+- Run cargo test --locked --lib --bins and build-release.ps1; test installer and real top-bar placement before publishing.
+- Release assets: setup executable, SHA256SUMS.txt and SHA256SUMS.txt.sig. The embedded public key belongs to the fork; the non-exportable signing key lives in the Windows user's CNG key store (BatteryHub Island Fork Release Signing). Never publish the private key. Builds signed by a different key require manual migration.
+- Do not download/install upstream binaries over the fork or publish an unreviewed upstream sync. Keep the official upstream main untouched.
+- No GitHub release until actual on-screen placement, mode switching, hover cards, fullscreen and install/update have been checked.

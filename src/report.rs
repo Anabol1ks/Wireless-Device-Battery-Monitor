@@ -16,7 +16,7 @@ use windows::Win32::Devices::Properties::{
 use crate::drivers::sdi::{CLASS_OF_DEVICE, DevNode, DevSet};
 use crate::hid::{self, HidColl};
 
-pub const REPO: &str = crate::update::REPO;
+pub const REPO: &str = "ferloom/Wireless-Device-Battery-Monitor";
 
 /// Types the user can choose (sent in English).
 pub const TYPES: [&str; 5] = ["mouse", "keyboard", "headset", "controller", "other"];

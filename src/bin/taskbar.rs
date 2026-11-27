@@ -263,6 +263,12 @@ const ID_CHARGE_ANIM: usize = 214;
 const ID_RING: usize = 215;
 /// "Show connection icons": a small dongle / Bluetooth / Wi-Fi badge next to each device.
 const ID_CONNECTION_ICONS: usize = 216;
+const ID_TOPBAR_OFF: usize = 217;
+const ID_TOPBAR_LEFT: usize = 218;
+const ID_TOPBAR_RIGHT: usize = 219;
+const ID_TOPBAR_MARGIN_LESS: usize = 220;
+const ID_TOPBAR_MARGIN_MORE: usize = 221;
+const ID_TOPBAR_FULLSCREEN: usize = 222;
 
 /// Widget positions (registry WidgetLeft): next to the clock, at the left end, right after the
 /// taskbar icons, right before them (centred icons), or where it was put with the mouse.
@@ -377,6 +383,9 @@ struct Tracked {
 
 #[derive(Default)]
 struct App {
+    topbar: u32, // 0 = taskbar, 1 = left, 2 = right
+    topbar_margin: u32,
+    topbar_hide_fullscreen: bool,
     main: HWND,
     strip: HWND,
     taskbar: HWND,
@@ -1800,6 +1809,11 @@ impl App {
 
     /// DPI scale, orientation and size of the taskbar `bar` (what its widget is rendered for).
     fn bar_target(&self, bar: HWND) -> Target {
+        if self.topbar != 0 {
+            let s = self.scale();
+            let h = topbar_band().map(|r| r.bottom - r.top).unwrap_or((32.0 * s) as i32);
+            return Target { s, vertical: false, extent: h, shift_y: 0.0 };
+        }
         let dpi = unsafe { GetDpiForWindow(bar) };
         let s = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         let mut c = RECT::default();
@@ -2381,6 +2395,7 @@ impl App {
 
     /// "Change position": the widget in `strip` follows the mouse along its taskbar until a click.
     fn begin_move(&mut self, strip: HWND) {
+        if self.topbar != 0 { return; }
         let strip = if self.view(strip).is_some() { strip } else { self.strip };
         if strip.0.is_null() || self.strip_vertical(strip) {
             return;
@@ -2547,6 +2562,10 @@ impl App {
 
     /// What the strip has to be rendered for right now: taskbar height, DPI and theme.
     fn render_target(&self) -> (i32, u32, bool) {
+        if self.topbar != 0 {
+            let h = topbar_band().map(|r| r.bottom - r.top).unwrap_or(0);
+            return (h, (self.scale() * 96.0) as u32, self.light);
+        }
         let mut client = RECT::default();
         unsafe {
             let _ = GetClientRect(self.taskbar, &mut client);
@@ -2558,6 +2577,9 @@ impl App {
     /// when the taskbar cannot host it right now: no taskbar / notification area (Explorer is
     /// restarting or uses an unknown layout), or a vertical taskbar.
     fn ensure_strip(&mut self) -> bool {
+        if self.topbar != 0 {
+            return self.ensure_topbar();
+        }
         unsafe {
             // The strip is only valid while it still is a window and a child of a live taskbar; a
             // handle that outlived Explorer can be reused by an unrelated window.
@@ -2685,6 +2707,14 @@ impl App {
             }
             return;
         }
+        if self.topbar != 0 {
+            if self.ensure_topbar() {
+                if self.fallback { self.set_fallback(false); }
+                if self.render_target() != self.painted_for { self.paint(); } else { self.place(); }
+                self.sync_app_icon();
+            } else { self.set_fallback(true); }
+            return;
+        }
         if self.ensure_strip() {
             self.remove_orphan_strips();
             self.fail_ticks = 0;
@@ -2712,6 +2742,7 @@ impl App {
     /// No taskbar the widget is shown on has room beside its task buttons: the levels move to
     /// notification-area icons (said once in a notification) until one has room again.
     fn sync_crowded(&mut self) {
+        if self.topbar != 0 { return; }
         // A mode switch while the menu is up would hide the strip that owns it (#609, menu).
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -2776,6 +2807,7 @@ impl App {
     /// right), next to that taskbar's clock. Taskbars of other monitors exist only when Windows
     /// shows the taskbar on all displays.
     fn sync_mirrors(&mut self) {
+        if self.topbar != 0 { return; }
         // A menu opened on a copy owns that strip too: keep the copies as they are until it closes.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -3261,7 +3293,7 @@ impl App {
 
     /// One icon per device with its level drawn in it; the tooltip is the same as on the strip.
     fn sync_tray(&mut self) {
-        let light = self.light;
+        let light = if self.topbar != 0 { ui::taskbar_is_light() } else { self.light };
         let normal = if light { rgb(20, 20, 20) } else { rgb(255, 255, 255) };
         let size = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem()) };
         let devices = self.visible();
@@ -3323,7 +3355,7 @@ impl App {
     /// The app's own notification-area icon: shown while the strip has nothing to show because the
     /// empty-strip icon is turned off, so the menu stays a right-click away.
     fn sync_app_icon(&mut self) {
-        let want = self.hide_empty && self.loaded && !self.fallback && self.visible().is_empty();
+        let want = !self.fallback && ((self.hide_empty && self.loaded && self.visible().is_empty()) || (self.topbar != 0 && !unsafe { IsWindowVisible(self.strip).as_bool() }));
         unsafe {
             match (want, self.app_icon) {
                 (true, None) => {
@@ -3360,6 +3392,7 @@ impl App {
 
     /// Keeps the strip just left of the notification area (checked every second, like the original).
     fn place(&mut self) {
+        if self.topbar != 0 { self.place_topbar(); return; }
         // The strip owns the open menu; hiding, popping or moving it now dismisses the menu and
         // leaves the widget apparently off until the next placement tick brings it back.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3447,6 +3480,74 @@ impl App {
             if !was && IsWindowVisible(strip).as_bool() && !self.popping(strip) {
                 self.start_pop(strip, false);
             }
+        }
+    }
+
+    // A separate layered popup, owned by our own main window instead of Explorer.
+    fn ensure_topbar(&mut self) -> bool {
+        unsafe {
+            if !self.taskbar.0.is_null() && !IsWindow(Some(self.taskbar)).as_bool() { self.taskbar = HWND::default(); }
+            if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) { self.taskbar = bar; }
+            if is_our_strip(self.strip) && GetWindow(self.strip, GW_OWNER).is_ok_and(|p| p == self.main) { return true; }
+            if is_our_strip(self.strip) { let _ = DestroyWindow(self.strip); }
+            self.strip = HWND::default();
+            let Some(strip) = create_copy(self.main) else { return false; };
+            self.strip = strip;
+            self.strip_popup = true;
+            self.vertical = false;
+            self.primary_hidden = false;
+            self.mirrors_ready = true;
+            self.last_place = Default::default();
+            self.painted_for = Default::default();
+        }
+        if !self.fallback { self.paint(); }
+        true
+    }
+
+    fn switch_topbar(&mut self, mode: u32) {
+        self.hide_tip();
+        if self.topbar == 0 && !self.strip.0.is_null() { self.set_primary_hidden(true); }
+        self.drop_mirrors();
+        self.mirror_in.clear();
+        self.glide = None;
+        if is_our_strip(self.strip) { unsafe { let _ = DestroyWindow(self.strip); } }
+        self.strip = HWND::default();
+        self.strip_popup = false;
+        self.topbar = mode;
+        self.icons_mode = false;
+        save_dword("TopbarMode", mode);
+        save_dword("NotificationIcons", 0);
+        self.light = mode == 0 && ui::taskbar_is_light();
+        self.card_cache.clear();
+        self.fallback = false;
+        self.crowded = false;
+        self.remove_tray();
+        self.primary_hidden = false;
+        self.mirrors_ready = true;
+        self.last_place = Default::default();
+        self.painted_for = Default::default();
+        self.tick();
+    }
+
+    fn place_topbar(&mut self) {
+        if self.strip.0.is_null() || self.fallback || MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        let size = self.mv.size;
+        let margin = (self.topbar_margin as f32 * self.scale()).round() as i32;
+        let at = topbar_band().and_then(|r| topbar_position(r, size, self.topbar == 1, margin));
+        if at.is_none() || (self.topbar_hide_fullscreen && topbar_fullscreen()) {
+            self.hide_tip();
+            unsafe { let _ = ShowWindow(self.strip, SW_HIDE); }
+            return;
+        }
+        let at = at.unwrap();
+        let px = if self.strip == self.hovered && self.mv.lit.len() == self.mv.px.len() { &self.mv.lit } else { &self.mv.px };
+        let mut cur = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.strip, &mut cur);
+            if !IsWindowVisible(self.strip).as_bool() || cur.left != at.x || cur.top != at.y || cur.right - cur.left != size.cx || cur.bottom - cur.top != size.cy {
+                self.push_px_at(self.strip, px, size, Some(at));
+            }
+            let _ = SetWindowPos(self.strip, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 
@@ -5263,7 +5364,10 @@ impl App {
 impl App {
     /// Re-reads the taskbar theme and TaskbarOffset (start-up and WM_SETTINGCHANGE only).
     fn refresh_settings(&mut self) {
-        self.light = ui::taskbar_is_light();
+        self.topbar = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TopbarMode").unwrap_or_else(|| match std::env::var("BH_TOPBAR_PREVIEW").as_deref() { Ok("left") => 1, Ok("right") => 2, _ => 0 }).min(2);
+        self.topbar_margin = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TopbarMargin").unwrap_or(16).min(160);
+        self.topbar_hide_fullscreen = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TopbarHideFullscreen").is_none_or(|v| v != 0);
+        self.light = self.topbar == 0 && ui::taskbar_is_light();
         self.offset = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffset").unwrap_or(0);
         let side = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft").unwrap_or(0);
         self.side = side.min(SIDE_FREE);
@@ -5550,6 +5654,48 @@ fn save_dword(name: &str, value: u32) {
 /// itself decides that: it takes such a monitor's taskbar out of the topmost band (it goes behind
 /// the game), so the copy follows the taskbar. Guessing from the window's size hid it wrongly for
 /// borderless windows that cover a monitor without being full-screen apps (e.g. Wallpaper Engine).
+// Island reserves a band at the top of the primary monitor via the work area.
+fn topbar_band() -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() { return None; }
+        let r = mi.rcMonitor;
+        let h = mi.rcWork.top - r.top;
+        if !(24..=160).contains(&h) { return None; }
+        Some(RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + h })
+    }
+}
+
+// Keep the middle third clear for Island; never place outside the reserved band.
+fn topbar_position(band: RECT, size: SIZE, left: bool, margin: i32) -> Option<POINT> {
+    let width = band.right - band.left;
+    let height = band.bottom - band.top;
+    if margin < 0 || size.cx <= 0 || size.cy <= 0 || size.cy > height || size.cx + margin > width / 3 { return None; }
+    Some(POINT { x: if left { band.left + margin } else { band.right - margin - size.cx }, y: band.top + (height - size.cy) / 2 })
+}
+
+fn topbar_active() -> bool { with_app(|a| a.topbar != 0 && !a.icons_mode).unwrap_or(false) }
+
+fn topbar_fullscreen() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || IsIconic(fg).as_bool() { return false; }
+        let mut pid = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() { return false; }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, &mut cls) as usize;
+        if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") { return false; }
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut rc = RECT::default();
+        if !GetMonitorInfoW(m, &mut mi).as_bool() || GetWindowRect(fg, &mut rc).is_err() { return false; }
+        let r = mi.rcMonitor;
+        rc.left <= r.left && rc.top <= r.top && rc.right >= r.right && rc.bottom >= r.bottom
+    }
+}
+
 fn fullscreen_over(bar: HWND) -> bool {
     unsafe { GetWindowLongW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 }
 }
@@ -5944,6 +6090,18 @@ unsafe fn show_menu(from: Option<HWND>) {
             // Widget: how and where the strip looks (#520).
             if let Ok(widget) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(widget);
+                let (topbar, margin, hide_fullscreen) = with_app(|a| (a.topbar, a.topbar_margin, a.topbar_hide_fullscreen)).unwrap_or_default();
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (id, mode, label) in [(ID_TOPBAR_OFF, 0, n_("Taskbar")), (ID_TOPBAR_LEFT, 1, n_("Top bar - left")), (ID_TOPBAR_RIGHT, 2, n_("Top bar - right"))] {
+                        let _ = AppendMenuW(sub, MF_STRING | check(!icons_mode && topbar == mode), id, &windows::core::HSTRING::from(tr(label)));
+                    }
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                    let grey = if topbar != 0 && !icons_mode { MF_ENABLED } else { MF_GRAYED };
+                    let _ = AppendMenuW(sub, MF_STRING | grey, ID_TOPBAR_MARGIN_LESS, &windows::core::HSTRING::from(trf("Decrease edge margin ({px} px)", &[("px", &margin.to_string())])));
+                    let _ = AppendMenuW(sub, MF_STRING | grey, ID_TOPBAR_MARGIN_MORE, &windows::core::HSTRING::from(trf("Increase edge margin ({px} px)", &[("px", &margin.to_string())])));
+                    let _ = AppendMenuW(sub, MF_STRING | grey | check(hide_fullscreen), ID_TOPBAR_FULLSCREEN, &windows::core::HSTRING::from(tr("Hide top bar in fullscreen")));
+                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Display location")));
+                }
                 let _ = AppendMenuW(
                     widget,
                     MF_STRING | check(!hide_empty),
@@ -6219,7 +6377,8 @@ unsafe fn show_menu(from: Option<HWND>) {
             ui::set_menu_theme(owner, dark);
             // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
             let modern = ui::ModernMenu::apply(menu, &icons, owner, dark);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, owner, None);
+            let alignment = if topbar_active() { TPM_TOPALIGN } else { TPM_BOTTOMALIGN };
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment, pt.x, pt.y, None, owner, None);
             // Whatever the mouse crossed while the menu was open does not open the card.
             with_app(|a| a.hide_tip());
             drop(modern);
@@ -6246,8 +6405,23 @@ unsafe fn show_menu(from: Option<HWND>) {
                 }
                 ID_CHECK_UPDATES => check_for_updates(main, false),
                 ID_VERSIONS => open_version_list(main),
+                ID_TOPBAR_OFF | ID_TOPBAR_LEFT | ID_TOPBAR_RIGHT => {
+                    let mode = match cmd.0 as usize { ID_TOPBAR_LEFT => 1, ID_TOPBAR_RIGHT => 2, _ => 0 };
+                    with_app(|a| a.switch_topbar(mode));
+                }
+                ID_TOPBAR_MARGIN_LESS | ID_TOPBAR_MARGIN_MORE => {
+                    with_app(|a| {
+                        a.topbar_margin = if cmd.0 as usize == ID_TOPBAR_MARGIN_LESS { a.topbar_margin.saturating_sub(8) } else { (a.topbar_margin + 8).min(160) };
+                        save_dword("TopbarMargin", a.topbar_margin);
+                        a.place();
+                    });
+                }
+                ID_TOPBAR_FULLSCREEN => {
+                    with_app(|a| { a.topbar_hide_fullscreen = !a.topbar_hide_fullscreen; save_dword("TopbarHideFullscreen", a.topbar_hide_fullscreen as u32); a.place(); });
+                }
                 ID_ICONS_MODE => {
                     let on = with_app(|a| {
+                        if a.topbar != 0 { a.switch_topbar(0); }
                         a.icons_mode = !a.icons_mode;
                         save_dword("NotificationIcons", a.icons_mode as u32);
                         if a.icons_mode {
@@ -7543,6 +7717,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topbar_stays_in_outer_thirds() {
+        let band = RECT { left: 0, top: 0, right: 1920, bottom: 34 };
+        let size = SIZE { cx: 160, cy: 34 };
+        assert_eq!(topbar_position(band, size, true, 16).unwrap().x, 16);
+        assert_eq!(topbar_position(band, size, false, 16).unwrap().x, 1744);
+        assert!(topbar_position(band, SIZE { cx: 640, cy: 34 }, false, 16).is_none());
+        assert!(topbar_position(band, SIZE { cx: 160, cy: 35 }, true, 16).is_none());
+    }
 
     #[test]
     fn old_click_mode_is_a_normal_hover_card() {

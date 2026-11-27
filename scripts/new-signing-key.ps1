@@ -13,7 +13,7 @@
 # is gone, and users need a manual install of a build with a new key.
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
-$name = 'BatteryHub Release Signing'
+$name = 'BatteryHub Island Fork Release Signing'
 Add-Type -AssemblyName System.Core
 if ([System.Security.Cryptography.CngKey]::Exists($name)) {
     throw "The key '$name' already exists. Delete it first only if you really mean to replace it."
