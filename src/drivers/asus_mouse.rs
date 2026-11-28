@@ -19,6 +19,7 @@ use crate::util::Deadline;
 
 const VID: u16 = 0x0B05;
 const REPLY_MS: u64 = 600;
+const ATTEMPTS: usize = 3;
 
 /// Scale of the battery byte: percent, or a level 0..4.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -28,7 +29,7 @@ pub enum Scale {
 }
 
 /// (pid, name, scale, on its cable). G-Helper's wired id of a mouse is two below its receiver's
-/// (the TUF Mini Miku's two ids are not told apart: both are shown as on the receiver).
+/// (one below for the TUF Mini Miku).
 const KNOWN: [(u16, &str, Scale, bool); 30] = [
     (0x1A72, "ROG Gladius III Aimpoint", Scale::Percent, false),
     (0x1A70, "ROG Gladius III Aimpoint", Scale::Percent, true),
@@ -59,7 +60,7 @@ const KNOWN: [(u16, &str, Scale, bool); 30] = [
     (0x1949, "ROG Strix Impact II Wireless", Scale::Steps, false),
     (0x1947, "ROG Strix Impact II Wireless", Scale::Steps, true),
     (0x1C57, "TUF Gaming Mini Miku Edition", Scale::Percent, false),
-    (0x1C56, "TUF Gaming Mini Miku Edition", Scale::Percent, false),
+    (0x1C56, "TUF Gaming Mini Miku Edition", Scale::Percent, true),
 ];
 
 pub fn request() -> [u8; 3] {
@@ -79,14 +80,19 @@ pub fn decode(r: &[u8], scale: Scale) -> Option<Option<(i32, bool)>> {
 
 fn read(c: &HidColl, scale: Scale) -> Option<Option<(i32, bool)>> {
     let d = HidDev::open(c)?;
-    d.flush();
-    if !d.write(&request()) {
-        return None;
-    }
-    let end = Deadline::in_ms(REPLY_MS);
-    while !end.passed() {
-        if let Some(v) = d.read(end.left_ms()).and_then(|r| decode(&r, scale)) {
-            return Some(v);
+    // G-Helper asks up to three times: a waking mouse can miss a request or answer "0".
+    for _ in 0..ATTEMPTS {
+        d.flush();
+        if !d.write(&request()) {
+            return None;
+        }
+        let end = Deadline::in_ms(REPLY_MS);
+        while !end.passed() {
+            match d.read(end.left_ms()).and_then(|r| decode(&r, scale)) {
+                Some(Some(v)) => return Some(Some(v)),
+                Some(None) => break,
+                None => {}
+            }
         }
     }
     Some(None)
@@ -142,10 +148,11 @@ mod tests {
         let mut e = reply(3, 0);
         e[1] = 0xFF; // error reply
         assert_eq!(decode(&e, Scale::Steps), None);
-        // Every wired id has its receiver's id two above it.
+        // Every wired id has its receiver's id two above it (one for the TUF Mini Miku).
         for (pid, name, _, cable) in KNOWN {
             if cable {
-                assert!(KNOWN.iter().any(|k| k.0 == pid + 2 && k.1 == name && !k.3), "{pid:04X}");
+                let receiver = pid + if pid == 0x1C56 { 1 } else { 2 };
+                assert!(KNOWN.iter().any(|k| k.0 == receiver && k.1 == name && !k.3), "{pid:04X}");
             }
         }
     }

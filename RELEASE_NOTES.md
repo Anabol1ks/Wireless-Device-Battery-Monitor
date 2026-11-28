@@ -1,4 +1,4 @@
-# BatteryHub v1.9 (Rust)
+# BatteryHub v2.0 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,10 +6,39 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v1.9.exe` | Setup: Install / Update / Uninstall |
+| `BatteryHub-Taskbar-Setup-v2.0.exe` | Setup: Install / Update / Uninstall |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
+
+## New in v2.0
+
+### Added
+
+- **CPU, GPU and RAM** on the taskbar (off by default, *Widget* → *Show CPU, GPU and RAM*): a widget of its own with its own place, the ring style included, and a card with the last five minutes and the memory used, available and in total. Started from [siniakgleb069-ux](https://github.com/siniakgleb069-ux)'s pull request #814.
+- **Battery alerts per device:** your own notification level and XInput vibration with a test button, by [Dewaxe](https://github.com/Dewaxe) (#849).
+- **Keep a device on the taskbar when it disconnects** (device menu, off by default).
+- **Each monitor its own widget** with *Mirror other widgets* off: style, background, connection icons, CPU / GPU / RAM and shown devices too.
+- **Animations:** changing levels slide and rings grow or shrink, the ring style and the compact layout pop in when switched, CPU / GPU / RAM appear and leave smoothly.
+- **Icons** for the right-click menu items that had none.
+- **The widget inside the notification area** (opt-in registry setting, see the README), by [whytomato](https://github.com/whytomato) (#841).
+- **Devices, most of them not tried on hardware yet:** ATK N9 V2 headsets, Akko 8K receivers, Keychron Ultra-Link 8K and M5, HECATE G5 Max, 8BitDo Ultimate 2 Wireless, GameSir `3537:1098`, MOJHON gamepads, Baseus Eli 10i Fit, ARDOR GAMING Fury V2, ROCCAT Kone Pro Air, Redragon M916 / K1NG, MCHOSE A5 Ultra, VGN Dragonfly Turbo, EWEADN S7 / S9, MACHENIKE L9 X1, RK M3, Rapoo VT9 Air and VT7, LAMZU Maya, Zaopin 1K receiver, more CompX mice and SONiX keyboards, and QCY H3 Pro in USB mode. The full list is in the README.
+- The window that requests support for a device is translated.
+
+### Fixed
+
+- With no room on the taskbar the widget first switches to rings; notification-area icons only when even those don't fit.
+- The widget no longer stays invisible on a second monitor until the mouse goes over it.
+- Third-party tray icons no longer cause false "no room" decisions (#822).
+- StartAllBack segments: the outer device is no longer cut off (#850, please confirm).
+- Compact layout: levels are aligned on one line (#845, #821).
+- The hover card follows the taskbar's colour (#806).
+- A connection that is off now can be joined with another one (#818).
+- Logitech devices show as asleep again instead of disappearing (#586), and a level worked out from the voltage no longer reads too high while charging (#823).
+- Moto Buds are read over their classic Bluetooth service.
+- AJAZZ AJ139 V2: the level no longer jumps between readings.
+- ASUS mice that are just waking up are asked again before no level is shown.
+- MCHOSE X9 shows charging and full; a switched-off MCHOSE V9 Pro is no longer shown with a level.
 
 ## New in v1.9
 

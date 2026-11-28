@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CR_SUCCESS, DN_HAS_PROBLEM};
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName, DEVPKEY_DeviceContainer_Category};
 
-use super::moto_buds;
+use super::{baseus, moto_buds};
 use super::sdi::{BT_BATTERY, CLASS_OF_DEVICE, DevSet, IS_CONNECTED, container_of_interface};
 use crate::ble;
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
@@ -136,7 +136,8 @@ pub fn poll(ctx: &mut PollContext) {
     let mut container_le: BTreeMap<String, u64> = BTreeMap::new();
     let mut battery: BTreeMap<String, Found> = BTreeMap::new();
     let mut speakers: BTreeSet<String> = BTreeSet::new();
-    // Moto Buds already read over their own service (moto_buds.rs), whatever Windows calls them.
+    // Earbuds already read over their own service (moto_buds.rs, baseus.rs), whatever Windows
+    // calls them.
     let mut moto: BTreeSet<String> = BTreeSet::new();
 
     // Only the classic and LE root nodes supply connection state and phone addresses.
@@ -160,8 +161,8 @@ pub fn poll(ctx: &mut PollContext) {
             }
             container_name.insert(cid.clone(), name.clone());
             if let Some(a) = bt_address(inst) {
-                let key = moto_buds::key(a);
-                if ctx.out.iter().any(|o| o.key == key) {
+                let keys = [moto_buds::key(a), baseus::key(a)];
+                if ctx.out.iter().any(|o| keys.contains(&o.key)) {
                     moto.insert(cid.clone());
                 }
                 container_addr.insert(cid.clone(), a);

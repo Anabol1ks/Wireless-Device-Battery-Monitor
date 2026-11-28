@@ -47,6 +47,13 @@ const WAIT_MS: u64 = 700;
 const MAX_JUMP: i32 = 12;
 /// A big change is accepted once it has held for this long (a real charge over a longer gap).
 const JUMP_SETTLE: Duration = Duration::from_secs(5 * 60);
+/// Receiver readings kept to even out the level off the charger.
+const WINDOW: usize = 12;
+/// Older readings are dropped, but the last few always stay (long refresh intervals).
+const WINDOW_AGE: Duration = Duration::from_secs(15 * 60);
+const MIN_KEPT: usize = 3;
+/// A rise this big is a charge, once a second reading confirms it.
+const CHARGE_JUMP: i32 = 10;
 
 /// The output report, report ID 0 first.
 pub fn request() -> [u8; 65] {
@@ -187,13 +194,36 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Stable {
     level: i32,
     charging: bool,
     source: Source,
     /// Time of the last real reading: a big jump is only trusted after this was this old.
     at: Instant,
+    /// The latest raw receiver readings, oldest first.
+    recent: Vec<(Instant, i32)>,
+}
+
+/// The level to show for a new reading off the charger. An AJ139 V2 MC reports coarse steps, dips of
+/// 3-20 points under load and an 80 % placeholder after waking, as measured by aj139-battery-tray
+/// (MIT, github.com/DiogoSaraiva14/aj139-battery-tray). So the highest recent reading is shown and it
+/// only goes down, unless the mouse was charged.
+fn settle(recent: &mut Vec<(Instant, i32)>, shown: i32, level: i32, now: Instant) -> i32 {
+    let high = shown + CHARGE_JUMP;
+    let charged = level >= high && recent.last().is_some_and(|&(_, previous)| previous >= high);
+    recent.push((now, level));
+    while recent.len() > WINDOW || recent.len() > MIN_KEPT && now.duration_since(recent[0].0) > WINDOW_AGE {
+        recent.remove(0);
+    }
+    if charged {
+        recent.drain(..recent.len() - 2);
+        return level;
+    }
+    let peak = recent.iter().map(|&(_, l)| l).max().unwrap_or(level);
+    // Every recent reading above the shown level is a small top-up.
+    let topped_up = recent.len() >= MIN_KEPT && recent.iter().all(|&(_, l)| l > shown);
+    if peak < shown || topped_up { peak } else { shown }
 }
 
 static LAST: Mutex<Option<Stable>> = Mutex::new(None);
@@ -213,15 +243,21 @@ fn choose_reading(
     let now = Instant::now();
     if receiver_present {
         if let Some((level, power)) = receiver.filter(|(level, _)| *level > 0) {
-            return Some(Stable { level, charging: power || cable_present, source: Source::Receiver, at: now });
+            let charging = power || cable_present;
+            let previous = last.filter(|s| !charging && s.source == Source::Receiver && s.level >= 0);
+            let (level, recent) = match previous {
+                Some(mut prev) => (settle(&mut prev.recent, prev.level, level, now), prev.recent),
+                None => (level, vec![(now, level)]),
+            };
+            return Some(Stable { level, charging, source: Source::Receiver, at: now, recent });
         }
         // The receiver exists but the mouse is silent / off. With the cable in, keep showing the
         // last receiver level as charging; without a level yet, show an unknown level, not 100 %.
         if cable_present {
             if let Some(prev) = last.filter(|s| s.source == Source::Receiver && s.level >= 0) {
-                return Some(Stable { charging: true, at: prev.at, ..prev });
+                return Some(Stable { charging: true, ..prev });
             }
-            return Some(Stable { level: -1, charging: true, source: Source::Receiver, at: now });
+            return Some(Stable { level: -1, charging: true, source: Source::Receiver, at: now, recent: Vec::new() });
         }
         return None;
     }
@@ -233,9 +269,9 @@ fn choose_reading(
         && (level - prev.level).abs() > MAX_JUMP
         && now.duration_since(prev.at) < JUMP_SETTLE
     {
-        return Some(Stable { charging: prev.charging || charging, at: prev.at, ..prev });
+        return Some(Stable { charging: prev.charging || charging, ..prev });
     }
-    Some(Stable { level, charging, source: Source::Cable, at: now })
+    Some(Stable { level, charging, source: Source::Cable, at: now, recent: Vec::new() })
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -288,23 +324,23 @@ pub fn poll(ctx: &mut PollContext) {
         }
     }
     if receiver_present || cable_present {
-        let cached = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let picked = choose_reading(receiver_present, cable_present, receiver, cable, cached);
         // A silent mouse (asleep or empty) keeps its remembered level for when the cable goes in.
         if picked.is_some() {
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = picked;
+            LAST.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&picked);
         }
         let hw = if receiver_present { (RECEIVER_VID, PID) } else { (CABLE_VID, PID) };
         let s = DeviceStatus {
             key: format!("ajazz139:{}:{}", hex4(RECEIVER_VID), hex4(PID)),
             name: "AJAZZ wireless mouse".into(),
             kind: DeviceKind::Mouse,
-            via: picked.map(|s| s.source.via()).unwrap_or(if receiver_present { "2.4 GHz receiver" } else { "USB cable" }).into(),
+            via: picked.as_ref().map(|s| s.source.via()).unwrap_or(if receiver_present { "2.4 GHz receiver" } else { "USB cable" }).into(),
             hw: Some(hw),
             grace_sec: 1800,
             connected: picked.is_some(),
-            percent: picked.map(|s| s.level).unwrap_or(-1),
-            charging: picked.is_some_and(|s| s.charging),
+            percent: picked.as_ref().map(|s| s.level).unwrap_or(-1),
+            charging: picked.as_ref().is_some_and(|s| s.charging),
             ..Default::default()
         };
         ctx.add(s, RECEIVER_VID, PID);
@@ -506,9 +542,9 @@ mod tests {
 
     #[test]
     fn a_silent_receiver_holds_its_last_level_instead_of_jumping_to_the_cable() {
-        let prev = Stable { level: 50, charging: false, source: Source::Receiver, at: Instant::now() };
+        let prev = Stable { level: 50, charging: false, source: Source::Receiver, at: Instant::now(), recent: Vec::new() };
         assert_eq!(
-            snapshot(choose_reading(true, true, Some((0, false)), Some((100, true)), Some(prev))),
+            snapshot(choose_reading(true, true, Some((0, false)), Some((100, true)), Some(prev.clone()))),
             Some((50, true, Source::Receiver))
         );
         // With no level ever read, show an unknown level rather than the inflated cable 100 %.
@@ -520,22 +556,71 @@ mod tests {
 
     #[test]
     fn a_sudden_change_from_the_cable_waits_a_few_minutes() {
-        let prev = Stable { level: 40, charging: true, source: Source::Cable, at: Instant::now() };
+        let prev = Stable { level: 40, charging: true, source: Source::Cable, at: Instant::now(), recent: Vec::new() };
         assert_eq!(
-            snapshot(choose_reading(false, true, None, Some((100, true)), Some(prev))),
+            snapshot(choose_reading(false, true, None, Some((100, true)), Some(prev.clone()))),
             Some((40, true, Source::Cable))
         );
-        let old = Stable { at: Instant::now() - JUMP_SETTLE - Duration::from_secs(1), ..prev };
+        let old = Stable { at: Instant::now() - JUMP_SETTLE - Duration::from_secs(1), ..prev.clone() };
         assert_eq!(
             snapshot(choose_reading(false, true, None, Some((100, true)), Some(old))),
             Some((100, true, Source::Cable))
         );
         // Small changes are real charges and go through at once.
-        let prev = Stable { at: Instant::now(), ..prev };
+        let prev = Stable { at: Instant::now(), ..prev.clone() };
         assert_eq!(
-            snapshot(choose_reading(false, true, None, Some((41, true)), Some(prev))),
+            snapshot(choose_reading(false, true, None, Some((41, true)), Some(prev.clone()))),
             Some((41, true, Source::Cable))
         );
+    }
+
+    /// Feeds raw readings one refresh apart and returns the level shown after each.
+    fn shown_levels(every: Duration, raw: &[i32]) -> Vec<i32> {
+        let start = Instant::now();
+        let mut recent = vec![(start, raw[0])];
+        let mut shown = raw[0];
+        let mut out = vec![shown];
+        for (i, &level) in raw.iter().enumerate().skip(1) {
+            shown = settle(&mut recent, shown, level, start + every * i as u32);
+            out.push(shown);
+        }
+        out
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn dips_are_ignored_and_a_real_drop_shows_later() {
+        let mut raw = vec![100, 80, 100];
+        raw.extend([90; 12]);
+        raw.extend([92, 80, 90]);
+        let shown = shown_levels(MINUTE, &raw);
+        assert_eq!(shown[..14], [100; 14]); // the dip and the first eleven 90s
+        assert_eq!(shown[14..], [90; 4]); // then 90, which neither a 92 nor a dip moves
+    }
+
+    #[test]
+    fn a_rise_needs_a_second_reading() {
+        // One 80 after waking, on a mouse at 34 %.
+        assert_eq!(shown_levels(MINUTE, &[34, 34, 80, 34]), [34; 4]);
+        // Charged elsewhere.
+        assert_eq!(shown_levels(MINUTE, &[34, 34, 80, 80, 80]), [34, 34, 34, 80, 80]);
+        // Started during a dip.
+        assert_eq!(shown_levels(MINUTE, &[70, 90, 90]), [70, 70, 90]);
+    }
+
+    #[test]
+    fn a_long_refresh_interval_waits_for_three_readings() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(shown_levels(hour, &[90, 70, 80, 70]), [90, 90, 90, 80]);
+    }
+
+    #[test]
+    fn charging_shows_the_raw_level() {
+        let at = Instant::now();
+        let prev = Stable { level: 80, charging: false, source: Source::Receiver, at, recent: vec![(at, 80)] };
+        let next = choose_reading(true, false, Some((85, true)), None, Some(prev.clone()));
+        assert_eq!(snapshot(next), Some((85, true, Source::Receiver)));
     }
 
     #[test]

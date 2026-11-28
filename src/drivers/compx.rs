@@ -47,8 +47,13 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 38] = [
+const PRODUCTS: [Product; 46] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
+    // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
+    // read tested on an M916-ULT by MouseBatteryIndicator
+    // (github.com/yassine-akkari/MouseBatteryIndicator, README "Protocol").
+    p(0x3554, 0xF54F, "Wireless mouse", "m916", false),
+    p(0x3554, 0xF54D, "Wireless mouse", "m916", true),
     p(0x3554, 0xF508, "Pulsar mouse", "pulsar1k", false),
     p(0x3554, 0xF509, "Pulsar mouse", "pulsar4k", false),
     p(0x3554, 0xF507, "Pulsar mouse", "pulsar-cable", true),
@@ -66,6 +71,8 @@ const PRODUCTS: [Product; 38] = [
     // Zaopin ZPW MAX 8K receiver: confirmed on hardware by Joule (MIT, github.com/DillanCidral/Joule,
     // CompxProvider and docs/supported-devices.md); other Zaopin mice share it.
     p(0x3554, 0xF527, "Zaopin mouse", "zaopin8k", false),
+    p(0x3554, 0xF524, "Zaopin mouse", "zaopin1k", false), // #348
+    p(0x3554, 0xF526, "Zaopin mouse", "zaopin1k", true),
     // ATK NK receiver: measured on an ATK A9 SE by HaloBattery (providers/pulsar.py, issue #347),
     // also listed by Joule; other ATK mice share it.
     p(0x373B, 0x10C9, "ATK mouse", "atk10c9", false),
@@ -113,6 +120,10 @@ const PRODUCTS: [Product; 38] = [
     p(0x3554, 0xF5E4, "Monka mouse", "f5e4", false),
     p(0x379A, 0x3328, "HATOR Quasar 3 PRO", "quasar3pro", false),
     p(0x3554, 0xFB40, "IO Aurora Pro", "fb40", false), // receiver id shared with AULA keyboards
+    p(0x3554, 0xFB2A, "Akko mouse", "fb2a", false),
+    p(0x379A, 0x0CEC, "HATOR Quasar 3 Ultra", "quasar3ultra", false),
+    p(0x379A, 0x3319, "HATOR Quasar 3 Ultima", "quasar3ultima", false), // #831
+    p(0x373B, 0x11F4, "ATK Dragonfly A9 NB Ultra", "atk11f4", false),
 ];
 
 pub fn checksum(b: &[u8]) -> u8 {

@@ -37,6 +37,14 @@ const VID: u16 = 0x5253;
 const VID_REALTEK: u16 = 0x3837;
 const REALTEK_PIDS: [u16; 5] = [0x100C, 0x100B, 0x100A, 0x1001, 0x1012];
 const REALTEK_FIELDS: [u16; 2] = [0x41E4, VID_REALTEK];
+/// A 5253 receiver may name either of MCHOSE's vendor ids (myfinder-device-battery,
+/// engine/providers/mchose.py, MCHOSE_VIDS).
+const MCHOSE_FIELDS: [u16; 2] = [VID, VID_REALTEK];
+/// MCHOSE A5 Ultra on Realtek's own vendor id, asked only when the product string names it (M HUB's
+/// V2 read 11 06; battery-hub, src/main/hid/drivers/mchose-mouse.js, and myfinder's capture).
+const A5_ULTRA: (u16, u16) = (0x0BDA, 0x4762);
+const A5_ULTRA_NAMES: [&str; 2] = ["a5 ultra", "mchose a5 ultra"];
+const A5_ULTRA_FIELDS: [u16; 2] = [0x0001, 0x0BDA];
 /// Feature reports, in the order they are tried.
 const REPORTS: [u8; 2] = [0x12, 0x11];
 const CMD_STATUS: u8 = 0x06;
@@ -59,7 +67,23 @@ pub fn request(report: u8, len: usize) -> Vec<u8> {
 
 /// Decodes a feature report read back (report ID included).
 pub fn decode(r: &[u8]) -> Option<Status> {
-    decode_fields(r, &[VID])
+    decode_fields(r, &MCHOSE_FIELDS)
+}
+
+/// The A5 Ultra's reply: short report only, vid field 0001 or 0BDA, then its own pid; level 0 is
+/// the receiver answering without its mouse.
+pub fn decode_a5_ultra(r: &[u8]) -> Option<Status> {
+    if r.first() != Some(&0x11) {
+        return None;
+    }
+    let status = decode_fields(r, &A5_ULTRA_FIELDS)?;
+    if status == Status::Asleep {
+        return Some(status);
+    }
+    if u16::from_le_bytes([r[4] ^ 0xFF, r[5] ^ 0xFF]) != A5_ULTRA.1 {
+        return None;
+    }
+    Some(if matches!(status, Status::Reading(0, ..)) { Status::Asleep } else { status })
 }
 
 /// Like decode, accepting any of `fields` as the payload's vid field.
@@ -80,10 +104,14 @@ pub fn decode_fields(r: &[u8], fields: &[u16]) -> Option<Status> {
 
 fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
     let d = HidDev::open_feature_only(c)?;
-    REPORTS.iter().find_map(|&report| query_report(&d, report, c.feat_len() as usize, fields))
+    let len = c.feat_len() as usize;
+    if (c.vid, c.pid) == A5_ULTRA {
+        return query_report(&d, 0x11, len, decode_a5_ultra);
+    }
+    REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields)))
 }
 
-fn query_report(d: &HidDev, report: u8, len: usize, fields: &[u16]) -> Option<Status> {
+fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Option<Status>) -> Option<Status> {
     let req = request(report, len);
     let mut best = None;
     for attempt in 0..ATTEMPTS {
@@ -94,7 +122,7 @@ fn query_report(d: &HidDev, report: u8, len: usize, fields: &[u16]) -> Option<St
             break;
         }
         sleep_ms(120);
-        match d.get_feature(report).and_then(|r| decode_fields(&r, fields)) {
+        match d.get_feature(report).and_then(|r| parse(&r)) {
             Some(s @ Status::Reading(..)) => return Some(s),
             Some(Status::Asleep) => best = Some(Status::Asleep),
             None => {}
@@ -108,10 +136,11 @@ static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
 pub fn poll(ctx: &mut PollContext) {
     let mut products: Vec<(u16, u16)> = ctx.products(VID);
     products.extend(REALTEK_PIDS.iter().map(|&p| (VID_REALTEK, p)).filter(|&(v, p)| !ctx.is_claimed(v, p)));
+    products.extend((!ctx.is_claimed(A5_ULTRA.0, A5_ULTRA.1)).then_some(A5_ULTRA));
     for (vid, pid) in products {
-        let fields: &[u16] = if vid == VID_REALTEK { &REALTEK_FIELDS } else { &[VID] };
+        let fields: &[u16] = if vid == VID_REALTEK { &REALTEK_FIELDS } else { &MCHOSE_FIELDS };
         let colls = ctx.find(vid, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.feat_len() >= 65);
-        if colls.is_empty() {
+        if colls.is_empty() || (vid, pid) == A5_ULTRA && !A5_ULTRA_NAMES.contains(&hid::product_string(&colls[0]).trim().to_lowercase().as_str()) {
             continue;
         }
         let due = {
@@ -190,7 +219,7 @@ mod tests {
     fn asleep_and_invalid() {
         assert_eq!(decode(&reply(&[0; 11])), Some(Status::Asleep));
         // Wrong vid field, level out of range, the request read back, another report.
-        assert_eq!(decode(&reply(&[0x37, 0x38, 0, 0, 0, 0, 0, 0, 0x09, 50, 0])), None);
+        assert_eq!(decode(&reply(&[0x34, 0x12, 0, 0, 0, 0, 0, 0, 0x09, 50, 0])), None);
         assert_eq!(decode(&reply(&[0x53, 0x52, 0, 0, 0, 0, 0, 0, 0x09, 150, 0])), None);
         assert_eq!(decode(&[0x13, 0xF9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), None);
         assert_eq!(decode(&[0x12, 0xF9]), None);
@@ -204,8 +233,22 @@ mod tests {
         let a5 = [0xE4, 0x41, 0x0C, 0x10, 0, 0, 0, 0, 0x00, 80, 1];
         assert_eq!(decode_fields(&reply(&a5), &REALTEK_FIELDS), Some(Status::Reading(80, true, true)));
         assert_eq!(decode_fields(&reply(&[0; 11]), &REALTEK_FIELDS), Some(Status::Asleep));
-        // A 5253 payload is not taken from a 3837 receiver, nor a 3837 one from a 5253 receiver.
+        // A 5253 payload is not taken from a 3837 receiver; a 5253 receiver may name 3837.
         assert_eq!(decode_fields(&reply(&[0x53, 0x52, 0, 0, 0, 0, 0, 0, 0x09, 50, 0]), &REALTEK_FIELDS), None);
-        assert_eq!(decode(&reply(&k7)), None);
+        assert_eq!(decode(&reply(&k7)), Some(Status::Reading(58, false, false)));
+    }
+
+    #[test]
+    fn a5_ultra() {
+        let short = |payload: &[u8]| {
+            let mut r = reply(payload);
+            r[0] = 0x11;
+            r
+        };
+        let good = [0x01, 0x00, 0x62, 0x47, 0, 0, 0, 0, 0x09, 44, 0];
+        assert_eq!(decode_a5_ultra(&short(&good)), Some(Status::Reading(44, false, false)));
+        assert_eq!(decode_a5_ultra(&reply(&good)), None); // the long report is not its own
+        assert_eq!(decode_a5_ultra(&short(&[0x01, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0x09, 44, 0])), None); // another pid
+        assert_eq!(decode_a5_ultra(&short(&[0x01, 0x00, 0x62, 0x47, 0, 0, 0, 0, 0x09, 0, 0])), Some(Status::Asleep));
     }
 }

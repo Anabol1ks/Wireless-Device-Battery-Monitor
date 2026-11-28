@@ -18,7 +18,9 @@ use crate::util::{hex4, sleep_ms};
 const VID: u16 = 0x373E;
 /// LAMZU's other vendor id: only these receivers, as its bootloader ids must not get the query.
 /// Paro Aurora 8K (#778), listed on the same query in OpenMouse mouse-protocol (src/lamzu).
-const LAMZU_37B0: [u16; 1] = [0x000E];
+/// Maya 8K: the same feature query 83 in MouseDock (docs/device-db, "lamzu_feature83"); the id is
+/// also named by lamzuctl.
+const LAMZU_37B0: [u16; 2] = [0x000E, 0x0015];
 const QUERY: [u8; 7] = [0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83];
 
 #[derive(Debug, PartialEq)]

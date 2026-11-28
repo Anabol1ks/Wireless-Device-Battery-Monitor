@@ -26,6 +26,12 @@
 //!   mouse is asleep or switched off (the last known level stays shown, dimmed, during the grace
 //!   period).
 //!
+//! * VT7 Gen-2 on its 2.4 GHz receiver (PID 1413) or charging cable (4613): the same report `07` on
+//!   FF00:0002, shorter. Byte 1's high nibble is the link (2 receiver, 1 cable), byte 7 bit 1 is
+//!   charging, byte 8 the percent (0 and 1 are placeholders after plugging in). Layout from
+//!   battery-hub (src/main/hid/drivers/rapoo.js) and HaloBattery (MIT, providers/rapoo.py, checked on
+//!   a VT7 there). Only listened to.
+//!
 //! The push-only collections are only read, for a few seconds per poll: a mouse that is switched
 //! off sends nothing, so the last level stays shown (dimmed after the grace time) instead of a
 //! made-up value. A poll that hears nothing does not claim the device, so no flicker is introduced
@@ -39,6 +45,9 @@ const VID: u16 = 0x24AE;
 const VT9: u16 = 0x185A;
 const VT3: u16 = 0x1417;
 const VT3SE: u16 = 0x189F;
+/// Receivers that push `BB B0 .. LL` by themselves. The VT9 Air's 1200 sends the same frame
+/// (mouse_tool, github.com/wjyugutou/mouse_tool, native/src/devices/vt9_air.rs, read only).
+const LISTENED: [(u16, &str); 2] = [(VT9, "Rapoo VT9 PRO"), (0x1200, "Rapoo VT9 Air")];
 
 const HEADER: [u8; 2] = [0xBB, 0xB0];
 const REPORT_LEN: usize = 7;
@@ -52,6 +61,9 @@ const STATUS_LEN: usize = 19;
 const STATUS_LISTEN_MS: u64 = 11_000;
 const STATUS_QUICK_MS: u64 = 1_500;
 const VT3_MOUSE_PID: u16 = 0x4617;
+
+const VT7_RECEIVER: u16 = 0x1413;
+const VT7_CABLE: u16 = 0x4613;
 
 const VT3SE_STATUS: u8 = 0x06;
 const VT3SE_SUBTYPE: u8 = 0x56;
@@ -76,6 +88,11 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
     // The receiver id alone is shared by other Rapoo firmware; the pid in the frame identifies
     // the mouse behind it (the capture has 17 46 = 0x4617).
     (u16::from_le_bytes([r[13], r[14]]) == VT3_MOUSE_PID).then_some((r[8] as i32, r[7] == 2))
+}
+
+/// `(percent, charging)` from a VT7 Gen-2 status report.
+pub fn decode_vt7(r: &[u8]) -> Option<(i32, bool)> {
+    (r.len() >= 9 && r[0] == STATUS_ID && matches!(r[1] & 0xF0, 0x10 | 0x20) && (2..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] & 0x02 != 0))
 }
 
 /// Battery level from a VT3SE input report on FF01:0001 (report ID included), 0..=100.
@@ -133,22 +150,25 @@ fn paired<'a>(inputs: &'a [HidColl], triggers: &'a [HidColl]) -> Vec<(&'a HidCol
 }
 
 fn poll_all(ctx: &mut PollContext, quick: bool) {
-    if !ctx.is_claimed(VID, VT9) {
-        let colls = ctx.find(VID, VT9, |c| c.page() == 0xFF00 && c.usage() == 0x0002 && c.in_len() as usize == REPORT_LEN);
+    for (pid, name) in LISTENED {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0002 && c.in_len() as usize == REPORT_LEN);
         if let Some(level) = colls.iter().find_map(|c| listen(c, LISTEN_MS, decode)) {
             ctx.add(
                 DeviceStatus {
-                    key: format!("rapoo:{}", hex4(VT9).to_lowercase()),
-                    name: "Rapoo VT9 PRO".into(),
+                    key: format!("rapoo:{}", hex4(pid).to_lowercase()),
+                    name: name.into(),
                     kind: DeviceKind::Mouse,
                     via: "2.4 GHz receiver".into(),
-                    hw: Some((VID, VT9)),
+                    hw: Some((VID, pid)),
                     grace_sec: 1800,
                     percent: level,
                     ..Default::default()
                 },
                 VID,
-                VT9,
+                pid,
             );
         }
     }
@@ -173,6 +193,35 @@ fn poll_all(ctx: &mut PollContext, quick: bool) {
         VID,
         VT3,
     );
+}
+
+/// The VT7: cable first, and both connections are one mouse.
+fn poll_vt7(ctx: &mut PollContext, quick: bool) {
+    let window = if quick { STATUS_QUICK_MS } else { STATUS_LISTEN_MS };
+    let key = format!("rapoo:{}", hex4(VT7_RECEIVER).to_lowercase());
+    for (pid, via) in [(VT7_CABLE, "USB cable"), (VT7_RECEIVER, "2.4 GHz receiver")] {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        if ctx.out.iter().any(|o| o.key == key) {
+            ctx.claim(VID, pid);
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0002 && c.in_len() >= 9);
+        let Some((percent, charging)) = colls.iter().find_map(|c| listen(c, window, decode_vt7)) else { continue };
+        let s = DeviceStatus {
+            key: key.clone(),
+            name: "Rapoo VT7".into(),
+            kind: DeviceKind::Mouse,
+            via: via.into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            percent,
+            charging,
+            ..Default::default()
+        };
+        ctx.add(s, VID, pid);
+    }
 }
 
 fn poll_vt3se(ctx: &mut PollContext, quick: bool) {
@@ -206,12 +255,14 @@ fn poll_vt3se(ctx: &mut PollContext, quick: bool) {
 /// Full poll: wait long enough for the VT3's idle heartbeat.
 pub fn poll(ctx: &mut PollContext) {
     poll_all(ctx, false);
+    poll_vt7(ctx, false);
     poll_vt3se(ctx, false);
 }
 
 /// Quick poll (offline / asleep devices): only a short listen, so the 10 s timer is not blocked.
 pub fn poll_quick(ctx: &mut PollContext) {
     poll_all(ctx, true);
+    poll_vt7(ctx, true);
     poll_vt3se(ctx, true);
 }
 
@@ -274,6 +325,15 @@ mod tests {
         r[14] = 0x00; // not the mouse we know
         assert_eq!(decode_status(&r), None);
         assert_eq!(decode_status(&status(50, 0)[..18]), None); // short read
+    }
+
+    #[test]
+    fn vt7_reports() {
+        assert_eq!(decode_vt7(&[7, 0x20, 0, 0, 0, 0, 0, 1, 64, 0, 0, 0, 0]), Some((64, false)));
+        assert_eq!(decode_vt7(&[7, 0x10, 0, 0, 0, 0, 0, 2, 64]), Some((64, true)));
+        assert_eq!(decode_vt7(&[7, 0x20, 0, 0, 0, 0, 0, 0, 1]), None); // placeholder
+        assert_eq!(decode_vt7(&[7, 0x30, 0, 0, 0, 0, 0, 1, 64]), None); // unknown link
+        assert_eq!(decode_vt7(&frame(50)), None);
     }
 
     #[test]

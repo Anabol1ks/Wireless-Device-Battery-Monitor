@@ -7,21 +7,26 @@
 //! here from those facts. Vendor collection FF90:0001, report 55, 64 bytes each way:
 //!
 //!   request  55 65 01 00 ...
-//!   reply    55 65 LL 02 ...     LL = level in percent; byte 3 says which field it is (02 = battery)
+//!   reply    55 65 LL SS ...     LL = level in percent; SS = 02 on battery, 03 charging, 04 full
 //!
-//! Only this read is sent; no charging state. Not tested on hardware by this project (issue #147).
+//! The charging and full states are those of the same exchange on the ATK N9 V2 (atk_n9v2.rs); an X9
+//! sent `55 65 64 03` in the recording in issue #147. Other values (1A = headset off) are refused.
+//! Only this read is sent. Not tested on hardware by this project.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 
 const VID: u16 = 0x3837;
 const MODELS: [(u16, &str, &str); 2] = [(0x6045, "mchose:x9", "MCHOSE X9"), (0x600A, "mchose:v9turbo", "MCHOSE V9 Turbo+")];
 const REQUEST: [u8; 3] = [0x55, 0x65, 0x01];
-const FIELD_BATTERY: u8 = 0x02;
+const ON_BATTERY: u8 = 0x02;
+const CHARGING: u8 = 0x03;
+const FULL: u8 = 0x04;
 const REPLY_MS: u64 = 1500;
 
-/// The level in a reply (report id included).
-pub fn parse(r: &[u8]) -> Option<i32> {
-    (r.len() >= 4 && r[..2] == REQUEST[..2] && r[3] == FIELD_BATTERY && r[2] <= 100).then(|| r[2] as i32)
+/// (level, charging, full) from a reply (report id included).
+pub fn parse(r: &[u8]) -> Option<(i32, bool, bool)> {
+    let ok = r.len() >= 4 && r[..2] == REQUEST[..2] && matches!(r[3], ON_BATTERY | CHARGING | FULL) && r[2] <= 100;
+    ok.then(|| (r[2] as i32, r[3] == CHARGING, r[3] == FULL))
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -48,7 +53,7 @@ fn poll_model(ctx: &mut PollContext, pid: u16, key: &str, name: &str) {
         ..Default::default()
     };
     let s = match colls.iter().find_map(|c| HidDev::open(c)?.ask(&REQUEST, REPLY_MS, parse)) {
-        Some(percent) => DeviceStatus { percent, ..base },
+        Some((percent, charging, full)) => DeviceStatus { percent, charging, full, ..base },
         None => DeviceStatus { connected: false, ..base },
     };
     ctx.add(s, VID, pid);
@@ -60,7 +65,10 @@ mod tests {
 
     #[test]
     fn replies() {
-        assert_eq!(parse(&[0x55, 0x65, 76, 0x02, 0]), Some(76));
+        assert_eq!(parse(&[0x55, 0x65, 76, 0x02, 0]), Some((76, false, false)));
+        assert_eq!(parse(&[0x55, 0x65, 100, 0x03, 0]), Some((100, true, false))); // issue #147
+        assert_eq!(parse(&[0x55, 0x65, 100, 0x04, 0]), Some((100, false, true)));
+        assert_eq!(parse(&[0x55, 0x65, 0, 0x1A, 0]), None); // off
         assert_eq!(parse(&[0x55, 0x65, 1, 0x00, 0]), None); // the request, or another field
         assert_eq!(parse(&[0x55, 0x65, 101, 0x02, 0]), None);
         assert_eq!(parse(&[0x55, 0x66, 76, 0x02, 0]), None);

@@ -19,6 +19,10 @@ pub enum DeviceKind {
     Earbuds,
     /// A speaker (e.g. a portable Bluetooth box). Append new kinds: this is serialised by number.
     Speaker,
+    /// The system sensors of sysmon.rs (CPU, GPU, RAM): not battery devices.
+    Cpu,
+    Gpu,
+    Memory,
 }
 
 impl DeviceKind {
@@ -33,6 +37,8 @@ impl DeviceKind {
             DeviceKind::Phone => '\u{E8EA}',
             DeviceKind::Microphone => '\u{E720}',
             DeviceKind::Other => '\u{E83F}',
+            // Not used: device_icon draws these kinds' names as text instead.
+            DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory => '\u{E83F}',
         }
     }
 
@@ -51,6 +57,9 @@ impl DeviceKind {
             DeviceKind::Microphone => n_("Microphone"),
             DeviceKind::Earbuds => n_("Earbuds"),
             DeviceKind::Speaker => n_("Speaker"),
+            DeviceKind::Cpu => n_("CPU"),
+            DeviceKind::Gpu => n_("GPU"),
+            DeviceKind::Memory => n_("RAM"),
             DeviceKind::Other => n_("Device"),
         }
     }
@@ -123,6 +132,8 @@ pub struct DeviceStatus {
     /// false: receiver present, device switched off.
     pub connected: bool,
     pub millivolts: i32,
+    /// The system sensors' temperature in °C; -1 when it is not measured.
+    pub temp: i32,
     /// Keep showing the last value this long if the device stops answering.
     pub grace_sec: u32,
     pub vid: u16,
@@ -130,6 +141,8 @@ pub struct DeviceStatus {
     /// link - or None when it is not read over HID (Bluetooth properties, BLE broadcasts, XInput).
     /// When that hardware is gone, the device is gone too (not "asleep").
     pub hw: Option<(u16, u16)>,
+    /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
+    pub xinput_product: Option<(u16, u16)>,
 }
 
 impl Default for DeviceStatus {
@@ -149,14 +162,23 @@ impl Default for DeviceStatus {
             asleep: false,
             connected: true,
             millivolts: 0,
+            temp: -1,
             grace_sec: 0,
             vid: 0,
             hw: None,
+            xinput_product: None,
         }
     }
 }
 
 impl DeviceStatus {
+    pub fn vibration_product(&self) -> Option<(u16, u16)> {
+        if self.kind != DeviceKind::Gamepad {
+            return None;
+        }
+        self.xinput_product.or(self.hw).filter(|&(vid, pid)| vid != 0 && pid != 0)
+    }
+
     /// Short status text, e.g. "93%", "45% ⚡", "Full ✓", "?".
     pub fn status_text(&self) -> String {
         if !self.connected {
@@ -188,6 +210,12 @@ impl DeviceStatus {
     /// Charging (on power, not yet full).
     pub fn is_charging(&self) -> bool {
         self.connected && self.charging && !self.is_full()
+    }
+
+    /// A system sensor of sysmon.rs (CPU, GPU, RAM): its percent is the load, not a battery
+    /// level, so it takes no battery history, warnings or figures.
+    pub fn is_system(&self) -> bool {
+        matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory)
     }
 
     /// Level text: "32%", a coarse level ("Low"), or "?".
@@ -405,6 +433,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::razer_nari::poll(&mut ctx);
     drivers::rog_pelta::poll(&mut ctx);
     drivers::atk_mercury::poll(&mut ctx);
+    drivers::atk_n9v2::poll(&mut ctx);
     drivers::rongyuan::poll(&mut ctx);
     drivers::mchose_v9::poll(&mut ctx);
     drivers::barracuda_chroma::poll(&mut ctx);
@@ -450,6 +479,13 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::rog_omni::poll(&mut ctx);
     drivers::machenike::poll(&mut ctx);
     drivers::eweadn_x23::poll(&mut ctx);
+    drivers::eweadn_s9::poll(&mut ctx);
+    drivers::mojhon::poll(&mut ctx);
+    drivers::vgn_kc2::poll(&mut ctx);
+    drivers::akko::poll(&mut ctx);
+    drivers::hecate::poll(&mut ctx);
+    drivers::eightbitdo::poll(&mut ctx);
+    drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
     ctx.out
@@ -591,6 +627,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::razer_nari::poll(&mut ctx);
     drivers::rog_pelta::poll(&mut ctx);
     drivers::atk_mercury::poll(&mut ctx);
+    drivers::atk_n9v2::poll(&mut ctx);
     drivers::rongyuan::poll(&mut ctx);
     drivers::mchose_v9::poll(&mut ctx);
     drivers::barracuda_chroma::poll(&mut ctx);
@@ -636,9 +673,17 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::rog_omni::poll(&mut ctx);
     drivers::machenike::poll(&mut ctx);
     drivers::eweadn_x23::poll(&mut ctx);
+    drivers::eweadn_s9::poll(&mut ctx);
+    drivers::mojhon::poll(&mut ctx);
+    drivers::vgn_kc2::poll(&mut ctx);
+    drivers::akko::poll(&mut ctx);
+    drivers::hecate::poll(&mut ctx);
+    drivers::eightbitdo::poll(&mut ctx);
+    drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::steam::poll(&mut ctx); // listen-only; up to 5 s per live puck slot on a full read
     drivers::moto_buds::poll(&mut ctx);
+    drivers::baseus::poll(&mut ctx);
     drivers::airpods::poll(&mut ctx);
     drivers::bluetooth::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);

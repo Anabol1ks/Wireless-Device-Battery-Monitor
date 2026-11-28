@@ -1,5 +1,13 @@
 //! GameSir G7 Pro 8K PC (Aimlabs), in XInput mode. The Xbox battery report can
 //! say 100% while the vendor HID stream carries the actual percentage.
+//!
+//! 3537:1098 (e.g. Nova 2) is asked on FF7A:0001 (65-byte unnumbered reports) instead:
+//!   request  00 01 01 00 ...
+//!   reply    00 [1] = 01, [2..8] the pad's address (zeros: nothing linked), [19] level %, FF while
+//!            charging (no level then)
+//! From issue #826 (captured and compared with GameSir's app) and BrimDeck
+//! (src/BrimDeck.Core/Brands/GameSir.cs, from GamesirBatteryTray, MIT). The status frames streamed
+//! on the same collection (F4 ..) are skipped.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
@@ -7,9 +15,10 @@ use crate::util::Deadline;
 const VID: u16 = 0x3537;
 const CABLE: u16 = 0x10C5;
 const RECEIVER: u16 = 0x10C6;
+const STATUS_PAD: u16 = 0x1098;
 
 pub fn supports(vid: u16, pid: u16) -> bool {
-    vid == VID && matches!(pid, CABLE | RECEIVER)
+    vid == VID && matches!(pid, CABLE | RECEIVER | STATUS_PAD)
 }
 
 fn battery(report: &[u8]) -> Option<(i32, bool)> {
@@ -39,7 +48,41 @@ fn query(c: &HidColl) -> Option<(i32, bool)> {
     None
 }
 
+/// (level or -1, charging) from a 1098 status reply (report id 0 already stripped).
+fn status_reply(r: &[u8]) -> Option<(i32, bool)> {
+    if r.len() < 19 || r[0] != 0x01 || r[2..7].iter().all(|&b| b == 0) {
+        return None;
+    }
+    match r[18] {
+        0xFF => Some((-1, true)),
+        level @ 1..=100 => Some((i32::from(level), false)),
+        _ => None,
+    }
+}
+
+fn poll_status_pad(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, STATUS_PAD) {
+        return;
+    }
+    let colls = ctx.find(VID, STATUS_PAD, |c| c.page() == 0xFF7A && c.usage() == 0x0001 && c.in_len() == 65 && c.out_len() == 65);
+    let Some(d) = colls.first().and_then(HidDev::open) else { return };
+    // No answer: the pad is left to XInput.
+    let Some((percent, charging)) = d.ask(&[0x00, 0x01, 0x01], 600, status_reply) else { return };
+    let status = DeviceStatus {
+        key: format!("gamesir:{STATUS_PAD:04X}"),
+        name: "GameSir controller".into(),
+        kind: DeviceKind::Gamepad,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((VID, STATUS_PAD)),
+        percent,
+        charging,
+        ..Default::default()
+    };
+    ctx.add(status, VID, STATUS_PAD);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_status_pad(ctx);
     for (pid, via) in [(CABLE, "USB cable"), (RECEIVER, "2.4 GHz receiver")] {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -84,6 +127,24 @@ mod tests {
             report[36] = percent;
             assert_eq!(battery(&report), Some((i32::from(percent), true)));
         }
+    }
+
+    #[test]
+    fn status_pad_replies() {
+        // Issue #826, at 22 % (report id stripped).
+        let mut r = [0u8; 64];
+        r[..11].copy_from_slice(&[0x01, 0xC1, 0x77, 0xAB, 0x55, 0x03, 0x01, 0, 0, 0, 0x28]);
+        r[16..19].copy_from_slice(&[0x04, 0x02, 0x16]);
+        assert_eq!(status_reply(&r), Some((22, false)));
+        r[18] = 0xFF;
+        assert_eq!(status_reply(&r), Some((-1, true)));
+        r[18] = 0;
+        assert_eq!(status_reply(&r), None);
+        let mut echo = [0u8; 64];
+        echo[..2].copy_from_slice(&[0x01, 0x01]);
+        assert_eq!(status_reply(&echo), None);
+        r[0] = 0xF4; // the streamed status frame
+        assert_eq!(status_reply(&r), None);
     }
 
     #[test]

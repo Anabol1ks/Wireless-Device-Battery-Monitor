@@ -419,6 +419,7 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)>
                 };
                 out.push((b.left, b.right, label));
             }
+            drop_inside_tray(&mut out, &tray);
             Ok((out, tray))
         })();
         if init {
@@ -428,9 +429,24 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)>
     }
 }
 
+/// Removes the items lying inside a notification-area element: a third-party tray icon holds an
+/// `Image` with no id of its own, which would count as something in the widget's way whenever the
+/// notification area changes width (#822).
+fn drop_inside_tray(items: &mut Vec<(i32, i32, String)>, tray: &[(i32, i32)]) {
+    items.retain(|&(l, r, _)| !tray.iter().any(|&(a, b)| l >= a - EDGE_TOLERANCE && r <= b + EDGE_TOLERANCE));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_inside_tray_icons_are_not_items() {
+        let mut items: Vec<(i32, i32, String)> = [(407, 451), (1115, 1131), (1090, 1130)].map(|(l, r)| (l, r, String::new())).into();
+        drop_inside_tray(&mut items, &[(1107, 1139)]);
+        // The task button and an item only partly over the icon stay.
+        assert_eq!(items.iter().map(|i| (i.0, i.1)).collect::<Vec<_>>(), [(407, 451), (1090, 1130)]);
+    }
 
     #[test]
     fn tray_edge_ignores_offscreen_and_outside_rectangles() {

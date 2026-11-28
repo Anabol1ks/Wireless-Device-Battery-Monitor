@@ -1,8 +1,9 @@
-//! Motorola Moto Buds over their vendor GATT service. Windows does not expose the three battery
-//! levels, but the official Moto Buds app asks opcode 0x0005 and receives a notification with
-//! [left, right, case]: 0xFF = unknown, bit 7 = charging, low 7 bits = percent. Both generations
-//! of the service UUID are probed, and the notification of the matching generation is subscribed
-//! before the query. Nothing is ever written to the OTA service.
+//! Motorola Moto Buds. Windows does not expose the three battery levels, but the official Moto
+//! Buds app asks opcode 0x0005 and receives [left, right, case]: 0xFF = unknown, bit 7 = charging,
+//! low 7 bits = percent. The buds answer on a classic Bluetooth serial (RFCOMM) service with the
+//! app's UUID, each frame inside a "HEAD" .. CRC-32 "TAIL" envelope; that is asked first. A vendor
+//! GATT service with the bare frame is tried when it gives nothing. Both generations of the UUID
+//! are probed. Only the battery query is sent, and nothing ever goes to the OTA services.
 //!
 //! Protocol facts from Juanipis/motobuds, ThisWasAryan/MotoBudsDesktopUtility and StudioKeys/Quietbar
 //! (all MIT). Covers the plain Moto Buds / Buds+ / Buds Bass family; "Buds Pro / Sound by Bose" is a
@@ -19,7 +20,12 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
+use windows::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, SOCKADDR_BTH};
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
+use windows::Win32::Networking::WinSock::{
+    SEND_RECV_FLAGS, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET, SOL_SOCKET, WSADATA, WSAStartup, closesocket, connect, recv, send,
+    setsockopt, socket,
+};
 use windows::core::{GUID, Ref};
 
 use super::sdi::{DevSet, IS_CONNECTED};
@@ -90,6 +96,83 @@ fn battery_reply(frames: &[Vec<u8>]) -> Option<Battery> {
         .find_map(|(_, payload)| battery(payload))
 }
 
+/// The RFCOMM envelope: "HEAD", the frame's length LE, the frame, CRC-32 LE of all that, "TAIL".
+fn spp_wrap(frame: &[u8]) -> Vec<u8> {
+    let mut v = b"HEAD".to_vec();
+    v.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+    v.extend_from_slice(frame);
+    let crc = crate::install::crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v.extend_from_slice(b"TAIL");
+    v
+}
+
+/// The frames of every complete envelope in the bytes received so far.
+fn spp_frames(mut stream: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(at) = stream.windows(4).position(|w| w == b"HEAD") {
+        stream = &stream[at..];
+        let Some(len) = stream.get(4..6).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) else { break };
+        if stream.get(10 + len..14 + len) == Some(&b"TAIL"[..]) {
+            out.push(stream[6..6 + len].to_vec());
+            stream = &stream[14 + len..];
+        } else {
+            stream = &stream[1..]; // not an envelope, or not all of it here yet
+        }
+    }
+    out
+}
+
+/// A Winsock socket, closed on drop.
+struct Socket(SOCKET);
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        unsafe { closesocket(self.0) };
+    }
+}
+
+/// An RFCOMM connection to the service `service` of the device at `addr`.
+fn spp_connect(addr: u64, service: u128) -> Option<Socket> {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    if !*STARTED.get_or_init(|| unsafe { WSAStartup(0x0202, &mut WSADATA::default()) } == 0) {
+        return None;
+    }
+    let s = Socket(unsafe { socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32) }.ok()?);
+    let timeout = SPP_TIMEOUT_MS.to_le_bytes();
+    unsafe {
+        setsockopt(s.0, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout));
+        setsockopt(s.0, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout));
+    }
+    // Port 0: Windows looks the channel up in the device's service records by this id.
+    let to = SOCKADDR_BTH { addressFamily: AF_BTH, btAddr: addr, serviceClassId: GUID::from_u128(service), port: 0 };
+    let connected = unsafe { connect(s.0, (&raw const to).cast(), size_of::<SOCKADDR_BTH>() as i32) } == 0;
+    connected.then_some(s)
+}
+
+/// The battery over the classic serial service. The buds also send other frames after a
+/// connection, so reading goes on until the battery one or the time is up.
+fn ask_spp(addr: u64) -> Option<Battery> {
+    let s = SERVICES.iter().find_map(|&(service, ..)| spp_connect(addr, service))?;
+    let request = spp_wrap(&frame(OP_BATTERY, SEQ.fetch_add(1, Ordering::Relaxed), &[]));
+    if unsafe { send(s.0, &request, SEND_RECV_FLAGS(0)) } != request.len() as i32 {
+        return None;
+    }
+    let (mut got, mut chunk) = (Vec::new(), [0u8; 512]);
+    let end = Instant::now() + Duration::from_millis(SPP_TIMEOUT_MS as u64);
+    while Instant::now() < end {
+        let n = unsafe { recv(s.0, &mut chunk, SEND_RECV_FLAGS(0)) };
+        if n <= 0 {
+            break; // closed or timed out
+        }
+        got.extend_from_slice(&chunk[..n as usize]);
+        if let Some(b) = battery_reply(&spp_frames(&got)) {
+            return Some(b);
+        }
+    }
+    None
+}
+
 /// The device key of the buds at Bluetooth address `addr`.
 pub(super) fn key(addr: u64) -> String {
     format!("moto:{addr:012X}")
@@ -150,13 +233,15 @@ fn paired() -> Vec<Found> {
     out.into_values().collect()
 }
 
-struct Link {
+/// An open vendor GATT service: its write characteristic and the notifications received so far
+/// (also used by baseus.rs).
+pub(super) struct Link {
     _device: BluetoothLEDevice,
     _session: Option<GattSession>,
     write: GattCharacteristic,
     notify: GattCharacteristic,
     token: i64,
-    frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(super) frames: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Drop for Link {
@@ -168,8 +253,10 @@ impl Drop for Link {
     }
 }
 
-fn open(addr: u64) -> Option<Link> {
-    let log = |m: &str| debug_log(|| format!("moto buds {addr:012X}: {m}"));
+/// Opens the first of `services` (service, write, notify) the device at `addr` offers, with
+/// notifications switched on.
+pub(super) fn open(addr: u64, services_wanted: &[(u128, u128, u128)]) -> Option<Link> {
+    let log = |m: &str| debug_log(|| format!("gatt {addr:012X}: {m}"));
     let device = ble::wait(BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok()?, 4000)?;
     let session = device
         .BluetoothDeviceId()
@@ -179,7 +266,7 @@ fn open(addr: u64) -> Option<Link> {
     if let Some(s) = &session {
         let _ = s.SetMaintainConnection(true);
     }
-    for &(service, write_uuid, notify_uuid) in &SERVICES {
+    for &(service, write_uuid, notify_uuid) in services_wanted {
         let services = ble::wait(
             device.GetGattServicesForUuidWithCacheModeAsync(GUID::from_u128(service), BluetoothCacheMode::Uncached).ok()?,
             6000,
@@ -227,16 +314,23 @@ fn open(addr: u64) -> Option<Link> {
     None
 }
 
+/// One write with response; true when the device accepted it.
+pub(super) fn write(link: &Link, data: &[u8]) -> bool {
+    let send = || -> Option<GattCommunicationStatus> {
+        let writer = DataWriter::new().ok()?;
+        writer.WriteBytes(data).ok()?;
+        let buf = writer.DetachBuffer().ok()?;
+        ble::wait(link.write.WriteValueWithResultAsync(&buf).ok()?, 4000)?.Status().ok()
+    };
+    send() == Some(GattCommunicationStatus::Success)
+}
+
 fn ask(link: &Link) -> Option<Battery> {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let writer = DataWriter::new().ok()?;
-    writer.WriteBytes(&frame(OP_BATTERY, seq, &[])).ok()?;
-    let buf = writer.DetachBuffer().ok()?;
     if let Ok(mut m) = link.frames.lock() {
         m.clear(); // a notification can arrive while the write is in flight
     }
-    let result = ble::wait(link.write.WriteValueWithResultAsync(&buf).ok()?, 4000)?;
-    if result.Status().ok() != Some(GattCommunicationStatus::Success) {
+    if !write(link, &frame(OP_BATTERY, seq, &[])) {
         return None;
     }
     let end = Instant::now() + Duration::from_millis(2500);
@@ -265,6 +359,7 @@ fn retry_after() -> &'static Mutex<HashMap<u64, Instant>> {
 
 const CACHE_SECS: u64 = 300;
 const RETRY_SECS: u64 = 30;
+const SPP_TIMEOUT_MS: u32 = 4000;
 static SEQ: AtomicU16 = AtomicU16::new(0);
 
 pub fn poll(ctx: &mut PollContext) {
@@ -276,9 +371,7 @@ pub fn poll(ctx: &mut PollContext) {
         let now = Instant::now();
         let mut fresh = None;
         if retry_after().lock().is_ok_and(|m| m.get(&d.addr).is_none_or(|at| at.elapsed().as_secs() >= RETRY_SECS)) {
-            if let Some(link) = open(d.addr) {
-                fresh = ask(&link);
-            }
+            fresh = ask_spp(d.addr).or_else(|| open(d.addr, &SERVICES).and_then(|link| ask(&link)));
             if fresh.is_none() {
                 if let Ok(mut m) = retry_after().lock() {
                     m.insert(d.addr, now);
@@ -352,6 +445,23 @@ mod tests {
         let frames = [frame(1, 1, &[0]), vec![0, 5], frame(OP_BATTERY, 1, &[50, 60, 70])];
         assert_eq!(battery_reply(&frames).map(|b| (b.left, b.right, b.case)), Some((50, 60, 70)));
         assert_eq!(battery_reply(&frames[..2]), None);
+    }
+
+    #[test]
+    fn serial_envelope() {
+        let request = spp_wrap(&frame(OP_BATTERY, 7, &[]));
+        assert_eq!(request, [&b"HEAD"[..], &[8, 0, 0, 5, 0x80, 0, 0, 0, 7, 0], &[0x06, 0xCE, 0xB0, 0xDE], b"TAIL"].concat());
+        // Noise, another frame, a stray "HEAD", the battery, and the start of the next one.
+        let mut stream = b"xx".to_vec();
+        stream.extend(spp_wrap(&frame(1, 1, &[0])));
+        stream.extend_from_slice(b"HEAD\x01\x00zz");
+        stream.extend(spp_wrap(&frame(OP_BATTERY, 7, &[50, 60, 70])));
+        stream.extend_from_slice(&request[..9]);
+        let frames = spp_frames(&stream);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(battery_reply(&frames).map(|b| (b.left, b.right, b.case)), Some((50, 60, 70)));
+        assert!(spp_frames(&request[..request.len() - 1]).is_empty());
+        assert!(spp_frames(b"HEAD").is_empty());
     }
 
     #[test]

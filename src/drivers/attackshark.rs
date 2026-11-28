@@ -49,11 +49,26 @@ const ON_POWER: u8 = 0x02;
 const CHARGING: u8 = 0x03;
 /// Attack Shark X6 / R1: the level byte counts in tens (0..10).
 const TENS_MODEL: u8 = 0x10;
+/// ARDOR GAMING Fury V2: its frames carry model byte 00.
+const FURY_MODEL: u8 = 0x00;
+/// No frame heard, so no model byte.
+const NO_MODEL: u8 = 0xFF;
 /// Frames come about every 2 s; two matching ones are needed.
 const WAIT_MS: u64 = 5500;
 
 /// Decodes one input report (report ID included): Some((level, state)).
 pub fn decode(r: &[u8]) -> Option<(i32, u8)> {
+    // ARDOR GAMING Fury V2: `03 00 40 T3 NN`, T = quarter tier 1 / 3 / 7 / F, NN not the level
+    // (captures in github.com/fuyue521/Wireless-Device-Battery-Monitor-CN, docs/ardor_fury_v2.md).
+    if let &[0x03, FURY_MODEL, 0x40, tier @ (0x13 | 0x33 | 0x73 | 0xF3), _, ..] = r {
+        let percent = match tier >> 4 {
+            0x1 => 25,
+            0x3 => 50,
+            0x7 => 75,
+            _ => 100,
+        };
+        return Some((percent, ON_BATTERY));
+    }
     if r.len() < 5 || r[0] != 0x03 || (r[2] != 0x40 && r[2] != 0x41) || r[4] > 100 {
         return None;
     }
@@ -73,6 +88,7 @@ pub fn model_name(pid: u16, model: u8) -> &'static str {
         (_, 0x24) => "Attack Shark V6",
         (_, TENS_MODEL) => "Attack Shark X6 / R1",
         (_, 0x47) => "IO Nova SE",
+        (_, FURY_MODEL) => "ARDOR GAMING Fury V2",
         _ => "Attack Shark mouse",
     }
 }
@@ -97,7 +113,7 @@ pub fn pick(frames: &[(i32, u8)]) -> Option<(i32, u8)> {
 fn base(pid: u16, model: Option<u8>) -> DeviceStatus {
     DeviceStatus {
         key: format!("attackshark:{}", hex4(pid)),
-        name: model_name(pid, model.unwrap_or(0)).into(),
+        name: model_name(pid, model.unwrap_or(NO_MODEL)).into(),
         kind: DeviceKind::Mouse,
         via: if pid == CABLE_NOVA { "USB cable" } else { "2.4 GHz receiver" }.into(),
         hw: Some((VID, pid)),
@@ -195,6 +211,19 @@ mod tests {
         assert_eq!(model_name(RECEIVER_8K, 0x73), "Inphic IN10R MAX");
         assert_eq!(model_name(RECEIVER_8K, 0x99), "Wireless mouse");
         assert_eq!(model_name(RECEIVER, 0x3D), "Attack Shark mouse");
+    }
+
+    #[test]
+    fn fury_v2_tiers() {
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x33, 0x07]), Some((50, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x73, 0x08]), Some((75, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x13, 0x01]).map(|f| f.0), Some(25));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF3, 0x0A]).map(|f| f.0), Some(100));
+        // Another model, or an ordinary charging frame, is read as before.
+        assert_eq!(decode(&[0x03, 0x55, 0x40, 0x33, 0x07]), Some((7, 0x33)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x03, 0x32]), Some((50, CHARGING)));
+        assert_eq!(model_name(RECEIVER, FURY_MODEL), "ARDOR GAMING Fury V2");
+        assert_eq!(base(RECEIVER, None).name, "Attack Shark mouse");
     }
 
     #[test]

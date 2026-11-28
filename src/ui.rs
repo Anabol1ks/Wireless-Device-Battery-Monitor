@@ -373,6 +373,26 @@ pub mod glyph {
     pub const DELETE: char = '\u{E74D}';
     pub const CHECK: char = '\u{E73E}';
     pub const COLOR: char = '\u{E790}';
+    pub const PIN: char = '\u{E718}';
+    pub const LOCK: char = '\u{E72E}';
+    pub const BOLT: char = '\u{E945}';
+    pub const RING: char = '\u{EA3A}';
+    pub const COPY: char = '\u{E8C8}';
+    pub const WIFI: char = '\u{E701}';
+    pub const PICTURE: char = '\u{E91B}';
+    pub const SHRINK: char = '\u{E73F}';
+    pub const CHIP: char = '\u{E950}';
+    pub const TRAY: char = '\u{E90E}';
+    pub const NO_BATTERY: char = '\u{E996}';
+    pub const USB: char = '\u{E88E}';
+    pub const SILENT: char = '\u{E74F}';
+    pub const ADD: char = '\u{E710}';
+    pub const FOLDER: char = '\u{E8B7}';
+    pub const CHAT: char = '\u{E8BD}';
+    pub const HEART: char = '\u{EB51}';
+    pub const CLOCK: char = '\u{E823}';
+    pub const TOUCH: char = '\u{E7C9}';
+    pub const GLOW: char = '\u{E706}';
 }
 
 /// Whether Segoe Fluent Icons is installed (Windows 11); otherwise Segoe MDL2 Assets is used.

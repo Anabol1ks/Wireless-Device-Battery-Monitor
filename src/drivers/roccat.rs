@@ -110,7 +110,56 @@ fn query(d: &HidDev) -> Option<Vec<u8>> {
     }
 }
 
+/// Kone Pro Air: its 2.4 GHz dongle and the mouse on its cable, each with the vendor collection
+/// (page, interface; None = any) that takes the 64-byte frames.
+const KONE: [(u16, u16, Option<i32>, bool); 2] = [(0x2C8E, 0xFF00, None, false), (0x2C92, 0xFF13, Some(1), true)];
+
+/// Level from the answer to `90 0a`: `90 0a 04 00 00 LL ..`. `90 0a 03 ..` is the asleep mouse.
+///
+/// Request from eruption (github.com/eruption-project/eruption, roccat_kone_pro_air.rs) and
+/// OpenMouse mouse-protocol (docs/roccat-kone-pro-air-testing.md), whose capture matched byte 5
+/// with Swarm's own battery log (eruption reads byte 10 instead). Not confirmed on hardware here.
+pub fn decode_kone(r: &[u8]) -> Option<i32> {
+    (r.len() >= 6 && r[..3] == [0x90, 0x0A, 0x04] && (1..=100).contains(&r[5])).then(|| r[5] as i32)
+}
+
+fn poll_kone(ctx: &mut PollContext) {
+    for (pid, page, iface, cable) in KONE {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == page && iface.is_none_or(|i| c.iface == i) && c.in_len() == 65 && c.out_len() == 65);
+        let Some(first) = colls.first() else { continue };
+        let Some(d) = HidDev::open(first) else { continue };
+        let base = DeviceStatus {
+            key: "roccat:kone-pro-air".into(),
+            name: "ROCCAT Kone Pro Air".into(),
+            kind: DeviceKind::Mouse,
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            ..Default::default()
+        };
+        let s = match d.ask(&[0x00, 0x90, 0x0A], 600, decode_kone) {
+            Some(percent) => DeviceStatus { percent, charging: cable, ..base },
+            None if cable => continue,
+            None => DeviceStatus { connected: false, ..base },
+        };
+        // The mouse on its cable beside its dongle is one entry, shown as charging.
+        match ctx.out.iter_mut().find(|o| o.key == s.key) {
+            Some(shown) => {
+                if s.connected {
+                    *shown = s;
+                }
+                ctx.claim(VID, pid);
+            }
+            None => ctx.add(s, VID, pid),
+        }
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_kone(ctx);
     for (vid, pid) in ctx.products(VID) {
         if pid != SYN_MAX_AIR {
             continue;
@@ -157,6 +206,16 @@ mod tests {
         assert!(s.charging);
         assert_eq!(s.millivolts, 3940);
         assert_eq!(s.percent, -1);
+    }
+
+    // Frames from OpenMouse's Kone Pro Air captures.
+    #[test]
+    fn kone_status() {
+        assert_eq!(decode_kone(&[0x90, 0x0A, 0x04, 0x00, 0x00, 0x64, 0x00, 0x00]), Some(100));
+        assert_eq!(decode_kone(&[0x90, 0x0A, 0x04, 0x00, 0x00, 0x1E, 0x00, 0x00, 0xA0, 0x0A, 0x1E]), Some(30));
+        assert_eq!(decode_kone(&[0x90, 0x0A, 0x03, 0x00, 0xEC, 0xFA, 0x0D, 0x00]), None); // asleep
+        assert_eq!(decode_kone(&[0x10, 0x50, 0x04, 0x00, 0x00, 0x1E]), None);
+        assert_eq!(decode_kone(&[0x90, 0x0A, 0x04]), None);
     }
 
     #[test]

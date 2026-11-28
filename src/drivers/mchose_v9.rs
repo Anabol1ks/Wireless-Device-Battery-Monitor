@@ -9,9 +9,11 @@
 //!   request  55 65 01 00 ...
 //!   reply    55 65 LL SS ...     LL = level in percent, SS = status
 //!
-//! Status 00 was measured on the cable (charging), 02 on battery (HaloBattery); anything else is
-//! shown as not charging. Only this id and only its 64/64-byte vendor collections are written to.
-//! No reply means the headset is off or out of range (the receiver stays enumerated).
+//! Status 00 was measured on the cable (charging), 02 on battery (HaloBattery), 1A is a headset
+//! that is off (MyFinder, engine/providers/mchose_headset.py); anything else is shown as not
+//! charging. Only this id and only its 64/64-byte vendor collections are written to, FF90 first.
+//! No reply means the headset is off or out of range (the receiver stays enumerated). MyFinder
+//! also reports that M HUB reads no battery with receiver firmware below 0008.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
@@ -21,7 +23,11 @@ const PID: u16 = 0x385D;
 const REPORT: u8 = 0x55;
 const CMD_BATTERY: u8 = 0x65;
 const LEN: usize = 64;
-const REPLY_MS: u64 = 500;
+const REPLY_MS: u64 = 1000;
+/// The collection M HUB's reads use; the receiver's other 64-byte one is tried after it.
+const BATTERY_PAGE: u16 = 0xFF90;
+/// Status byte of a headset that is switched off.
+const STATUS_OFF: u8 = 0x1A;
 
 pub fn request() -> [u8; LEN] {
     let mut r = [0u8; LEN];
@@ -31,7 +37,7 @@ pub fn request() -> [u8; LEN] {
 
 /// Some((level, charging)) from a reply (report id included).
 pub fn parse(r: &[u8]) -> Option<(i32, bool)> {
-    (r.len() >= 4 && r[0] == REPORT && r[1] == CMD_BATTERY && r[2] <= 100).then(|| (r[2] as i32, r[3] == 0x00))
+    (r.len() >= 4 && r[0] == REPORT && r[1] == CMD_BATTERY && r[2] <= 100 && r[3] != STATUS_OFF).then(|| (r[2] as i32, r[3] == 0x00))
 }
 
 fn read(c: &HidColl) -> Option<(i32, bool)> {
@@ -53,7 +59,8 @@ pub fn poll(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID) {
         return;
     }
-    let colls = ctx.find(VID, PID, |c| c.page() >= 0xFF00 && c.out_len() as usize == LEN && c.in_len() as usize == LEN);
+    let mut colls = ctx.find(VID, PID, |c| c.page() >= 0xFF00 && c.out_len() as usize == LEN && c.in_len() as usize == LEN);
+    colls.sort_by_key(|c| c.page() != BATTERY_PAGE);
     let Some(first) = colls.first() else { return };
     let product = hid::product_string(first);
     let product = product.trim();
@@ -87,6 +94,7 @@ mod tests {
     fn replies() {
         assert_eq!(parse(&[0x55, 0x65, 60, 0x00, 0x00]), Some((60, true))); // on the cable
         assert_eq!(parse(&[0x55, 0x65, 20, 0x02, 0x00]), Some((20, false))); // on battery
+        assert_eq!(parse(&[0x55, 0x65, 20, 0x1A, 0x00]), None); // switched off
         assert_eq!(parse(&[0x55, 0x11, 3, 0x00]), None); // EQ-mode reply
         assert_eq!(parse(&[0x55, 0x65, 120, 0x02]), None);
         assert_eq!(parse(&[0x56, 0x65, 50, 0x02]), None);

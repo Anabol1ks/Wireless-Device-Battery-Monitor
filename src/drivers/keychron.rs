@@ -14,12 +14,16 @@
 //!   A4 is the KC_GET_BATTERY command of ldkv/qmk_firmware#1. Keychron's stock keyboard firmware
 //!   reports its battery only over Bluetooth and never answers A4 through the receiver; then the
 //!   query times out and A4 is not asked again for KB_RETRY_AFTER (nothing is shown for it).
+//! * The Ultra-Link 8K receiver (3434:D028) and the M5 on its cable (D048), on FFC1:0001 (64-byte
+//!   reports): `B3 06` is answered by `B4 06`, byte 20 = level in bits 0..6, charging in bit 7. From
+//!   HaloBattery (MIT, providers/keychron.py, after keychron-battery-dkms). Only this read is sent.
 #![allow(clippy::doc_overindented_list_items)]
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::drivers::vgn_kc2;
 use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4, sleep_ms};
 
@@ -175,7 +179,33 @@ fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
     ctx.add(s, VID, rpid);
 }
 
+/// The Ultra-Link 8K receiver and the cable that speaks the same read.
+fn poll_8k(ctx: &mut PollContext) {
+    for (pid, name, via) in [(0xD048u16, "Keychron M5", "USB cable"), (0xD028, "Keychron Ultra-Link 8K", "2.4 GHz receiver")] {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFC1 && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
+        let Some(d) = colls.first().and_then(HidDev::open) else { continue };
+        let base = DeviceStatus {
+            key: format!("keychron:{}", hex4(pid).to_lowercase()),
+            name: name.into(),
+            kind: DeviceKind::Mouse,
+            via: via.into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            ..Default::default()
+        };
+        let s = match (0..3).find_map(|_| d.ask(&vgn_kc2::request(), 500, vgn_kc2::status)) {
+            Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
+            None => DeviceStatus { connected: false, ..base },
+        };
+        ctx.add(s, VID, pid);
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_8k(ctx);
     for rpid in RECEIVERS {
         if ctx.is_claimed(VID, rpid) {
             continue;

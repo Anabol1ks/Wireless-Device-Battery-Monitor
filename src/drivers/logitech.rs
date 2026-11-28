@@ -445,7 +445,7 @@ fn read_battery10(h: &Hidpp, idx: u8, s: &mut DeviceStatus) -> bool {
 type UnitSlot = (String, u8, u16);
 
 /// Unit ids read while devices answered: a device keeps its `logi:unit:` key when reading the unit
-/// id fails or it sleeps and its receiver has no serial for it (issue #586).
+/// id fails (issue #586).
 static UNIT_IDS: std::sync::Mutex<Option<HashMap<UnitSlot, String>>> = std::sync::Mutex::new(None);
 
 /// The unit id for a device's key: the one just read, else the receiver's serial for the slot,
@@ -465,6 +465,24 @@ fn remember_unit(id: &UnitSlot, unit: &str) {
 
 fn remembered_unit(id: &UnitSlot) -> Option<String> {
     UNIT_IDS.lock().ok()?.as_ref()?.get(id).cloned()
+}
+
+/// Last level read off the charger, per device, for those whose level comes from the voltage.
+static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, i32>>> = std::sync::Mutex::new(None);
+
+/// The charger raises the voltage, so a level worked out from it while charging reads far too high
+/// (issue #823): the level from before charging is shown instead, or none when there is none.
+fn hold_while_charging(s: &mut DeviceStatus) {
+    if s.millivolts == 0 {
+        return;
+    }
+    let Ok(mut m) = OFF_CHARGER.lock() else { return };
+    let m = m.get_or_insert_with(HashMap::new);
+    if s.charging {
+        s.percent = m.get(&s.key).copied().unwrap_or(-1);
+    } else {
+        m.insert(s.key.clone(), s.percent);
+    }
 }
 
 /// Identifies the physical device a HID collection belongs to, so two receivers with the same
@@ -575,6 +593,7 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
         }
         crate::util::debug_log(|| format!("  index {idx}: battery found {found}, '{}' {}%", s.name, s.percent));
         if found {
+            hold_while_charging(&mut s);
             if s.kind == DeviceKind::Other {
                 s.kind = guess_kind(&s.name);
             }
@@ -590,9 +609,8 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
                 DeviceKind::Keyboard => "Logitech wireless keyboard".into(),
                 _ => s.name,
             };
-            if let Some(unit) = stable_unit("", slot.and_then(|sl| sl.serial), remembered_unit(&unit_id)) {
-                s.key = format!("logi:unit:{unit}");
-            }
+            // It keeps the slot key: under the unit key the app would remove the device instead of
+            // showing it asleep (issue #586).
             s.connected = false;
             s.vid = 0x046D;
             s.hw = Some((0x046D, pid));
@@ -639,6 +657,21 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charging_voltage_level_is_held() {
+        let mut s = DeviceStatus { key: "test:823".into(), millivolts: 4100, charging: true, percent: 100, ..Default::default() };
+        hold_while_charging(&mut s);
+        assert_eq!(s.percent, -1); // nothing read off the charger yet
+        (s.charging, s.percent) = (false, 60);
+        hold_while_charging(&mut s);
+        (s.charging, s.percent) = (true, 100);
+        hold_while_charging(&mut s);
+        assert_eq!(s.percent, 60);
+        (s.millivolts, s.percent) = (0, 80); // the device's own percentage is kept
+        hold_while_charging(&mut s);
+        assert_eq!(s.percent, 80);
+    }
 
     #[test]
     fn name_chunks_use_wire_byte_offsets() {
