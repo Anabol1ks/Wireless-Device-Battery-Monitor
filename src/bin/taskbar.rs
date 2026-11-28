@@ -41,6 +41,8 @@ const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 6;
 const WM_SHOW_UPDATED: u32 = WM_APP + 7;
 /// tray_probe found where a secondary taskbar's notification area begins.
 const WM_TRAY_PROBED: u32 = WM_APP + 8;
+/// A pair of same-named connections was found: ask once whether to join them.
+const WM_SAME_NAME_PROMPT: u32 = WM_APP + 10;
 /// Another window came to the front: copies over a full-screen window step aside at once.
 const WM_FOREGROUND: u32 = WM_APP + 20;
 /// A background write of the history finished (wparam: 1 = written).
@@ -381,6 +383,30 @@ struct Tracked {
     reported: String,
 }
 
+/// Ring power states, in the order the bolt colour moves through them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingPower {
+    Off,
+    Charging,
+    Full,
+}
+
+/// One ring animation: the state it came from, the state it is going to, and when it started.
+#[derive(Clone, Copy)]
+struct RingAnim {
+    at: Instant,
+    from: RingPower,
+    to: RingPower,
+}
+
+/// Blend two COLORREFs (stored as 0x00BBGGRR) channel by channel.
+fn mix_color(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let (ar, ag, ab) = split(a);
+    let (br, bg, bb) = split(b);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    rgb(mix(ar, br), mix(ag, bg), mix(ab, bb))
+}
+
 #[derive(Default)]
 struct App {
     topbar: u32, // 0 = taskbar, 1 = left, 2 = right
@@ -429,8 +455,8 @@ struct App {
     charge_t0: ChargeClock,
     /// "Ring style": each device as its icon inside a ring filled to its level.
     ring: bool,
-    /// Ring charging transitions: when power was plugged / unplugged and which way it went.
-    ring_charge: HashMap<String, (Instant, bool)>,
+    /// Ring power transitions: from which bolt colour to which, including 100% (blue) and unplug.
+    ring_charge: HashMap<String, RingAnim>,
     /// Show a small connection badge (dongle, Bluetooth, Wi-Fi, cable) next to each device.
     connection_icons: bool,
     /// Toggling the badges: when it started and whether they are appearing (else disappearing).
@@ -482,9 +508,9 @@ struct App {
     /// Since when the mouse is on neither the strip nor the card: the card closes shortly after,
     /// so the mouse can move from the strip onto it.
     card_away: Option<Instant>,
-    /// A card opened by a click: (device, strip). Another click or the menu closes it; the mouse
-    /// leaving both the strip and the card closes it only in the "Away" mode (#439).
-    card_pinned: Option<(usize, HWND)>,
+    /// A card opened by a click: (device key, strip). Another click or the menu closes it; the
+    /// mouse leaving both the strip and the card closes it only in the "Away" mode (#439).
+    card_pinned: Option<(String, HWND)>,
     /// Which of the two ways above the pinned card uses (the default is "click elsewhere").
     card_dismiss: settings::CardDismiss,
     /// Mouse hook while a "click elsewhere" card is open.
@@ -576,6 +602,8 @@ struct App {
     names: std::collections::HashMap<String, String>,
     /// Connections joined into one device (#644): secondary key -> key that keeps the readings.
     merged: std::collections::HashMap<String, String>,
+    /// Same-named pair found in the latest read, waiting for the one-time offer on the UI thread.
+    duplicate_prompt: Option<(String, String)>,
     /// Keys of the devices with "Show on the taskbar" turned off.
     hidden: HashSet<String>,
     /// "Warn at 5%" state per device.
@@ -1299,13 +1327,18 @@ fn badge_progress(ms: f32, showing: bool) -> f32 {
 }
 
 /// A device's own ICO / PNG on the strip (#476), in place of the built-in glyph.
-fn custom_piece(dev: Option<usize>, key: &str, max: i32, alpha: u32, gap_after: i32) -> Option<Piece> {
+fn custom_piece(dev: Option<usize>, key: &str, max: i32, color: COLORREF, alpha: u32, gap_after: i32) -> Option<Piece> {
     let path = settings::icon_file(SETTINGS_KEY, key)?;
     let sprite = batteryhub::custom_icon::load(&path, max.max(1) as u32)?;
-    let m = Mask { w: sprite.w, h: sprite.h, a: vec![255; (sprite.w * sprite.h) as usize] };
-    let mut p = Piece::new(dev, m, COLORREF(0), alpha, gap_after);
+    Some(rgba_piece(dev, sprite, color, alpha, gap_after))
+}
+
+/// A full-colour piece. Its mask is the image's shape and `color` the colour of its glow.
+fn rgba_piece(dev: Option<usize>, sprite: batteryhub::custom_icon::Sprite, color: COLORREF, alpha: u32, gap_after: i32) -> Piece {
+    let m = Mask { w: sprite.w, h: sprite.h, a: sprite.px.iter().map(|&p| (p >> 24) as u8).collect() };
+    let mut p = Piece::new(dev, m, color, alpha, gap_after);
     p.rgba = Some(sprite.px);
-    Some(p)
+    p
 }
 
 /// Premultiplied ARGB pixels of a tinted mask, for composing a custom icon into a ring (#476).
@@ -1320,15 +1353,15 @@ fn rgba_mask(m: &Mask, color: COLORREF, alpha: u32) -> Vec<u32> {
 }
 
 /// Source-over of premultiplied ARGB pixels at `(x, y)` into a `w`-wide canvas.
-fn overlay_rgba(base: &mut [u32], w: i32, src: &[u32], sw: i32, x: i32, y: i32, alpha: u32) {
-    if sw <= 0 || alpha == 0 {
+fn overlay_rgba(base: &mut [u32], w: i32, src: &[u32], sw: i32, x: i32, y: i32) {
+    if sw <= 0 {
         return;
     }
     let sh = (src.len() / sw as usize) as i32;
     for yy in 0..sh {
         for xx in 0..sw {
             let s = src[(yy * sw + xx) as usize];
-            let sa = ((s >> 24) & 0xFF) * alpha / 255;
+            let sa = (s >> 24) & 0xFF;
             if sa == 0 {
                 continue;
             }
@@ -1350,6 +1383,16 @@ fn overlay_rgba(base: &mut [u32], w: i32, src: &[u32], sw: i32, x: i32, y: i32, 
     }
 }
 
+/// The pixels of a ring with a user's icon in its middle, fully opaque: the piece's own alpha
+/// dims them once (asleep devices).
+fn compose_ring(base: &Mask, arc: &Mask, sprite: &batteryhub::custom_icon::Sprite, base_color: COLORREF, arc_color: COLORREF) -> Vec<u32> {
+    let d = base.w;
+    let mut px = rgba_mask(base, base_color, 255);
+    overlay_rgba(&mut px, d, &rgba_mask(arc, arc_color, 255), d, 0, 0);
+    overlay_rgba(&mut px, d, &sprite.px, sprite.w, (d - sprite.w) / 2, (d - sprite.h) / 2);
+    px
+}
+
 /// A user's icon inside the battery ring (#476), composed into one full-colour piece.
 fn custom_ring_piece(dev: Option<usize>, key: &str, d: i32, thick: f32, frac: f32, gap: f32, base_mul: f32, bolt_open: f32, base_color: COLORREF, arc_color: COLORREF, alpha: u32, gap_after: i32) -> Option<Piece> {
     let path = settings::icon_file(SETTINGS_KEY, key)?;
@@ -1362,9 +1405,7 @@ fn custom_ring_piece(dev: Option<usize>, key: &str, d: i32, thick: f32, frac: f3
             *v = (*v).max(*a);
         }
     }
-    let mut px = rgba_mask(&base, base_color, alpha);
-    overlay_rgba(&mut px, d, &rgba_mask(&arc, arc_color, alpha), d, 0, 0, 255);
-    overlay_rgba(&mut px, d, &sprite.px, sprite.w, (d - sprite.w) / 2, (d - sprite.h) / 2, alpha);
+    let px = compose_ring(&base, &arc, &sprite, base_color, arc_color);
     let m = Mask { w: d, h: d, a: vec![255; (d * d) as usize] };
     let mut p = Piece::new(dev, m, COLORREF(0), alpha, gap_after);
     p.rgba = Some(px);
@@ -1579,9 +1620,12 @@ fn ring_bolt_mask(icon: &Mask, d: i32, thick: f32, gap: f32, open: f32) -> Mask 
     let (cx, cy, _, _) = ring_geometry(icon, d);
     let rm = (d as f32 / 2.0 - 1.0) - thick / 2.0;
     // Middle of the removed segment, then centre the bolt's ink there on x and y.
-    let gy = cy - rm * (gap * std::f32::consts::PI).cos() - (d as f32 * 0.07).round();
+    let gy = cy - rm * (gap * std::f32::consts::PI).cos() - (d as f32 * 0.07).round() - 1.0;
     let x0 = (cx - raw.w as f32 / 2.0).round() as i32;
-    let y0 = (gy - raw.h as f32 / 2.0).round().clamp(0.0, (d - raw.h) as f32) as i32;
+    // One pixel above the cell is allowed: the top of the bolt is its thinnest tip, so clipping
+    // that row is what actually lifts the visible bolt by 1 px at 100% DPI (where a plain 0 clamp
+    // kept it pinned to the top edge).
+    let y0 = (gy - raw.h as f32 / 2.0).round().clamp(-1.0, (d - raw.h) as f32) as i32;
     for yy in 0..raw.h {
         for xx in 0..raw.w {
             let (tx, ty) = (x0 + xx, y0 + yy);
@@ -1897,19 +1941,44 @@ impl App {
             let bolt_color = ui::bolt_color(d, light);
             let mark = bolt_color.is_some();
             let glow = settings::glow(SETTINGS_KEY, &d.key);
+            if self.ring && d.percent < 0 {
+                // Ring style without a level: the faint ring alone would read as 0%, so the "?"
+                // (or the coarse level) stands next to it. No filled arc, bolt or power colour.
+                let dpx = px(28.0);
+                let thick = (2.5 * s).max(2.0);
+                let ring_gap_after = px(4.0);
+                let icon = device_icon(d, ring_font, light);
+                let p = custom_ring_piece(Some(i), &d.key, dpx, thick, 0.0, 0.0, 1.0, 0.0, own, own, alpha, ring_gap_after)
+                    .unwrap_or_else(|| {
+                        let (base, _) = ring_masks_with(&icon, dpx, thick, 0.0, 0.0, 1.0);
+                        let mut p = Piece::new(Some(i), base, own, alpha, ring_gap_after);
+                        p.glow = glow;
+                        p
+                    });
+                pieces.push(p);
+                let gap = if badge_fade > 0.0 { px(2.0) } else { 0 };
+                pieces.push(Piece::new(Some(i), mask(&d.level(), text, light), fg, alpha, gap));
+                if badge_fade > 0.0 {
+                    let a = (alpha as f32 * badge_fade).round() as u32;
+                    if let Some(b) = badge_piece(Some(i), &d.via, &d.name, d.hw.map(|h| h.0), badge_icon_font, light, a, 0) {
+                        pieces.push(b);
+                    }
+                }
+                continue;
+            }
             if self.ring && d.percent >= 0 {
                 // Ring style: the icon inside a ring filled clockwise to the level. On power the
                 // top segment moves aside (with round ends), the unfilled remainder fades away and
                 // a bolt takes the gap; unplugging plays the same animation backwards.
                 let on_power = d.is_charging() || d.is_full();
-                let (open, fill, animating) = self.ring_charge_state(&d.key, on_power, d.percent, Instant::now());
+                let now = Instant::now();
+                let (open, fill, animating) = self.ring_charge_state(&d.key, on_power, d.percent, now);
+                let base_color = if low { red } else { own };
+                // Green while charging, blue at 100%, and a blue -> normal fade on unplug.
+                let ring_color = self.ring_color(&d.key, d, light, base_color, now, animating);
                 if !animating {
                     self.ring_charge.remove(&d.key);
                 }
-                // The ring and the bolt in its gap use the bolt's colour: green while charging,
-                // blue once the device reached 100% and is still on power.
-                let power_color = Self::ring_power_color(d, light);
-                let ring_color = if on_power || animating { power_color } else { bolt_color.unwrap_or(if low { red } else { own }) };
                 let dpx = px(28.0);
                 let thick = (2.5 * s).max(2.0);
                 let gap = RING_GAP * open;
@@ -1943,7 +2012,7 @@ impl App {
                 }
                 continue;
             }
-            let mut icon_piece = match custom_piece(Some(i), &d.key, px(24.0), alpha, px(5.0)) {
+            let mut icon_piece = match custom_piece(Some(i), &d.key, px(24.0), icon_tint(low), alpha, px(5.0)) {
                 Some(p) => p,
                 None => {
                     let icon = device_icon(d, icons, light);
@@ -2162,9 +2231,53 @@ impl App {
         }
     }
 
+    /// Starts the ring's animation when the new read `s` changes the device's power state.
+    fn track_ring_power(&mut self, s: &DeviceStatus, now: Instant) {
+        if s.percent < 0 {
+            // No level, no gauge: nothing to animate.
+            self.ring_charge.remove(&s.key);
+            return;
+        }
+        let was = self.devices.get(&s.key).map(|t| Self::ring_power(&t.status)).unwrap_or(RingPower::Off);
+        let now_power = Self::ring_power(s);
+        if was != now_power {
+            let from = self.ring_charge.get(&s.key).map(|a| a.to).unwrap_or(was);
+            self.ring_charge.insert(s.key.clone(), RingAnim { at: now, from, to: now_power });
+        }
+    }
+
     /// Colour of the ring and the bolt in its gap while on power.
     fn ring_power_color(d: &DeviceStatus, light: bool) -> COLORREF {
         ui::bolt_color(d, light).unwrap_or_else(|| ui::charging_color(light))
+    }
+
+    fn ring_power(d: &DeviceStatus) -> RingPower {
+        if d.is_full() {
+            RingPower::Full
+        } else if d.is_charging() {
+            RingPower::Charging
+        } else {
+            RingPower::Off
+        }
+    }
+
+    fn ring_anim_color(state: RingPower, light: bool, base: COLORREF) -> COLORREF {
+        match state {
+            RingPower::Off => base,
+            RingPower::Charging => ui::charging_color(light),
+            RingPower::Full => ui::full_color(light),
+        }
+    }
+
+    /// Ring colour during a transition. From 100% on unplug it goes straight from blue to the
+    /// normal icon colour; charging green is only an endpoint when it actually was the start state.
+    fn ring_color(&self, key: &str, d: &DeviceStatus, light: bool, base: COLORREF, now: Instant, animating: bool) -> COLORREF {
+        let Some(a) = self.ring_charge.get(key).filter(|_| animating) else {
+            return if Self::ring_power(d) == RingPower::Off { base } else { Self::ring_power_color(d, light) };
+        };
+        let p = (now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 / RING_CHARGE_MS).clamp(0.0, 1.0);
+        let eased = p * p * (3.0 - 2.0 * p);
+        mix_color(Self::ring_anim_color(a.from, light, base), Self::ring_anim_color(a.to, light, base), eased)
     }
 
     /// `(open, fill, animating)` for a ring: `open` 0..1 moves the top segment aside and fades in
@@ -2173,10 +2286,16 @@ impl App {
         let actual = (percent.clamp(0, 100) as f32) / 100.0;
         match self.ring_charge.get(key) {
             None => (if on_power { 1.0 } else { 0.0 }, actual, false),
-            Some(&(at, plugging)) => {
-                let p = (now.saturating_duration_since(at).as_secs_f32() * 1000.0 / RING_CHARGE_MS).clamp(0.0, 1.0);
+            Some(a) => {
+                let p = (now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 / RING_CHARGE_MS).clamp(0.0, 1.0);
                 let eased = p * p * (3.0 - 2.0 * p);
-                let open = if plugging { eased } else { 1.0 - eased };
+                // Only plugging / unplugging moves the arc. Charging -> full is a colour-only fade.
+                let open = match (a.from, a.to) {
+                    (RingPower::Off, RingPower::Off) => 0.0,
+                    (RingPower::Off, _) => eased,
+                    (_, RingPower::Off) => 1.0 - eased,
+                    _ => 1.0,
+                };
                 (open, actual, p < 1.0)
             }
         }
@@ -2184,12 +2303,12 @@ impl App {
 
     fn prune_ring_charge(&mut self) {
         let now = Instant::now();
-        self.ring_charge.retain(|_, (at, _)| now.saturating_duration_since(*at).as_secs_f32() * 1000.0 < RING_CHARGE_MS);
+        self.ring_charge.retain(|_, a| now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 < RING_CHARGE_MS);
     }
 
     fn ring_charge_animating(&self) -> bool {
         let now = Instant::now();
-        self.ring_charge.values().any(|&(at, _)| now.saturating_duration_since(at).as_secs_f32() * 1000.0 < RING_CHARGE_MS)
+        self.ring_charge.values().any(|a| now.saturating_duration_since(a.at).as_secs_f32() * 1000.0 < RING_CHARGE_MS)
     }
 
     fn sync_ring_charge_timer(&self) {
@@ -2739,6 +2858,13 @@ impl App {
         }
     }
 
+    /// Drops the last room answer for `bar`. A placement that could not be decided (UI Automation
+    /// still pending, taskbar hidden by a game, copy not rendered yet...) must not leave an old
+    /// "no room" behind for this tick to announce.
+    fn forget_room(&self, bar: HWND) {
+        self.rooms.borrow_mut().remove(&(bar.0 as isize));
+    }
+
     /// No taskbar the widget is shown on has room beside its task buttons: the levels move to
     /// notification-area icons (said once in a notification) until one has room again.
     fn sync_crowded(&mut self) {
@@ -3125,6 +3251,7 @@ impl App {
             // A copy is a topmost window of its own: it must not stay over a full-screen game or
             // video on that monitor (the taskbar itself goes behind those).
             if fullscreen_over(bar) {
+                self.forget_room(bar);
                 if IsWindowVisible(strip).as_bool() {
                     let _ = ShowWindow(strip, SW_HIDE);
                 }
@@ -3135,11 +3262,15 @@ impl App {
             let dpi = GetDpiForWindow(bar);
             let s = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
             // Its own render: its own size, for its own taskbar's orientation.
-            let Some(size) = self.view(strip).filter(|v| v.size.cx > 0).map(|v| v.size) else { return true };
+            let Some(size) = self.view(strip).filter(|v| v.size.cx > 0).map(|v| v.size) else {
+                self.forget_room(bar);
+                return true;
+            };
             if br.bottom - br.top > br.right - br.left {
                 // A vertical taskbar (left / right): like the main one, just above its clock and
                 // centred across its width.
                 if !self.strip_vertical(strip) {
+                    self.forget_room(bar);
                     return true; // rendered for a horizontal one: drawn again first
                 }
                 dbg_log(&format!("mirror: vertical bar {bar:?} rect {},{},{},{} main vertical {}", br.left, br.top, br.right, br.bottom, self.vertical));
@@ -3153,7 +3284,10 @@ impl App {
                     // Automation where its notification-area items start, as for horizontal ones.
                     _ => match batteryhub::tray_probe::tray_left(bar, br, self.main, WM_TRAY_PROBED) {
                         batteryhub::tray_probe::TrayEdge::Known(y) => y,
-                        batteryhub::tray_probe::TrayEdge::Pending => return true,
+                        batteryhub::tray_probe::TrayEdge::Pending => {
+                            self.forget_room(bar);
+                            return true;
+                        }
                         batteryhub::tray_probe::TrayEdge::Unknown => br.bottom - (130.0 * s) as i32,
                     },
                 };
@@ -3167,7 +3301,7 @@ impl App {
                 let mut client = RECT::default();
                 let _ = GetClientRect(bar, &mut client);
                 let left = ((client.right - size.cx) / 2).max(0);
-                self.rooms.borrow_mut().remove(&(bar.0 as isize));
+                self.forget_room(bar);
                 self.show_mirror_at(bar, strip, left, top.max(0), size);
                 return false;
             }
@@ -3199,13 +3333,19 @@ impl App {
                         batteryhub::tray_probe::TrayEdge::Known(x) => x,
                         // Not known yet (well under a second): stay hidden rather than show the copy in
                         // the wrong place; WM_TRAY_PROBED places it as soon as the answer is there.
-                        batteryhub::tray_probe::TrayEdge::Pending => return true,
+                        batteryhub::tray_probe::TrayEdge::Pending => {
+                            self.forget_room(bar);
+                            return true;
+                        }
                         batteryhub::tray_probe::TrayEdge::Unknown => br.right - (130.0 * s) as i32,
                     },
                 }
             };
             let lay = self.layout_of(strip);
-            let Some(left) = self.widget_left(bar, br, right, size.cx, s, &lay) else { return true };
+            let Some(left) = self.widget_left(bar, br, right, size.cx, s, &lay) else {
+                self.forget_room(bar);
+                return true;
+            };
             let mut client = RECT::default();
             let _ = GetClientRect(bar, &mut client);
             let top = ((client.bottom - size.cy) / 2).max(0);
@@ -3402,16 +3542,19 @@ impl App {
         // the same moment): a shown widget keeps following its place while a copy's is not known
         // yet (it moved only on the other monitor after a position change).
         if self.strip.0.is_null() || self.primary_hidden || (!self.mirrors_ready && unsafe { !IsWindowVisible(self.strip).as_bool() }) {
+            self.forget_room(self.taskbar);
             return;
         }
         unsafe {
             if self.strip_popup && (fullscreen_over(self.taskbar) || !IsWindowVisible(self.taskbar).as_bool()) {
+                self.forget_room(self.taskbar);
                 if IsWindowVisible(self.strip).as_bool() {
                     let _ = ShowWindow(self.strip, SW_HIDE);
                 }
                 return;
             }
             let Ok(tray) = FindWindowExW(Some(self.taskbar), None, w!("TrayNotifyWnd"), None) else {
+                self.forget_room(self.taskbar);
                 return;
             };
             let (mut tr, mut bar) = (RECT::default(), RECT::default());
@@ -3429,13 +3572,16 @@ impl App {
                 }
                 let top = top.max(0);
                 let left = ((client.right - self.mv.size.cx) / 2).max(0);
-                self.rooms.borrow_mut().remove(&(self.taskbar.0 as isize));
+                self.forget_room(self.taskbar);
                 self.place_strip_at(left, top, (tr, bar, top));
                 return;
             }
             // Placed as soon as UI Automation has told where the taskbar's items are.
             let lay = self.main_layout();
-            let Some(left) = self.widget_left(self.taskbar, bar, tr.left, self.mv.size.cx, self.scale(), &lay) else { return };
+            let Some(left) = self.widget_left(self.taskbar, bar, tr.left, self.mv.size.cx, self.scale(), &lay) else {
+                self.forget_room(self.taskbar);
+                return;
+            };
             let mut client = RECT::default();
             let _ = GetClientRect(self.taskbar, &mut client);
             let top = ((client.bottom - self.mv.size.cy) / 2).max(0);
@@ -4582,13 +4728,14 @@ impl App {
             }
             return;
         }
-        if self.card_pinned == Some((i, strip)) {
+        // By key: the device's place changes when others appear or leave.
+        if self.card_pinned.as_ref().is_some_and(|(k, s)| *k == key && *s == strip) {
             self.hide_tip();
             return;
         }
         self.tooltip_off();
         self.show_card(i, strip, from, to);
-        self.card_pinned = Some((i, strip));
+        self.card_pinned = Some((key.clone(), strip));
         self.card_dismiss = settings::card_dismiss(SETTINGS_KEY, &key);
         if self.card_dismiss == settings::CardDismiss::OutsideClick {
             self.watch_outside_click();
@@ -4775,10 +4922,30 @@ impl App {
         *fresh = out;
     }
 
+    /// A quick read sees only some connections of a joined device (#644): one that is off, asleep
+    /// or without a level must not replace a connection it did not read. When the connection shown
+    /// goes off itself, a full read looks for the others right after.
+    fn keep_other_connections(&mut self, fresh: &mut Vec<DeviceStatus>) {
+        let mut lost = false;
+        fresh.retain(|s| {
+            if !self.merged.values().any(|t| *t == s.key) {
+                return true;
+            }
+            let Some(shown) = self.devices.get(&s.key).map(|t| &t.status) else { return true };
+            if shown.hw == s.hw {
+                lost |= !s.connected;
+                return true;
+            }
+            s.connected && !s.asleep && s.percent >= 0
+        });
+        self.pending_change |= lost;
+    }
+
     /// Merges a quick read: only devices behind the receivers in `ids` are updated or removed.
     fn on_quick_result(&mut self, mut fresh: Vec<DeviceStatus>, ids: &[(u16, u16)]) {
         self.polling = false;
         self.canonicalize(&mut fresh);
+        self.keep_other_connections(&mut fresh);
         let keys: HashSet<String> = fresh.iter().map(|s| s.key.clone()).collect();
         self.devices.retain(|k, t| {
             if self.merged.contains_key(k) {
@@ -4830,13 +4997,10 @@ impl App {
             }
             let reported = std::mem::take(&mut s.name);
             s.name = self.names.get(&s.key).cloned().unwrap_or_else(|| reported.clone());
-            // Ring style: a change of power state starts the one-second open / close animation.
+            // Ring style: a change of power state animates the bolt colour too — green -> blue at
+            // 100%, and blue -> the normal icon colour on unplug (never a detour back through green).
             if self.ring {
-                let was = self.devices.get(&s.key).is_some_and(|t| t.status.is_charging() || t.status.is_full());
-                let plugged = s.is_charging() || s.is_full();
-                if was != plugged {
-                    self.ring_charge.insert(s.key.clone(), (now, plugged));
-                }
+                self.track_ring_power(&s, now);
             }
             self.check_critical(&s);
             self.devices.insert(s.key.clone(), Tracked { status: s, seen: now, reported });
@@ -5185,6 +5349,7 @@ impl App {
         settings::forget_device(SETTINGS_KEY, key);
         self.saved_order = settings::order(SETTINGS_KEY);
         self.names = settings::names(SETTINGS_KEY);
+        self.merged = settings::merged_targets(SETTINGS_KEY);
         self.hidden = settings::hidden(SETTINGS_KEY);
         self.paint();
         self.send_to_dashboards();
@@ -5358,12 +5523,51 @@ impl App {
             self.devchange = true;
             self.start_poll();
         }
+        if let Some(pair) = self.find_duplicate_pair() {
+            self.duplicate_prompt = Some(pair);
+            let _ = unsafe { PostMessageW(Some(self.main), WM_SAME_NAME_PROMPT, WPARAM(0), LPARAM(0)) };
+        }
     }
+
+    /// Finds two live connections the user sees under the same name. One offer per pair is kept in
+    /// the registry, so a declined (or accepted) offer never comes back after a restart.
+    fn find_duplicate_pair(&self) -> Option<(String, String)> {
+        if !settings::same_name_prompt(SETTINGS_KEY) {
+            return None;
+        }
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, t) in &self.devices {
+            if !t.status.connected || t.status.asleep || key.starts_with("demo:") || settings::is_merged(&self.merged, key) {
+                continue;
+            }
+            let name = t.status.name.trim();
+            if !name.is_empty() {
+                groups.entry(name.to_lowercase()).or_default().push(key.clone());
+            }
+        }
+        groups.values().find_map(|keys| {
+            first_unasked_pair(keys, |a, b| settings::duplicate_prompt_asked(SETTINGS_KEY, a, b))
+        })
+    }
+}
+
+/// First pair of same-named connections whose offer has not been made yet (oldest keys first).
+fn first_unasked_pair(keys: &[String], asked: impl Fn(&str, &str) -> bool) -> Option<(String, String)> {
+    for i in 0..keys.len() {
+        for j in i + 1..keys.len() {
+            let (a, b) = if keys[i] <= keys[j] { (&keys[i], &keys[j]) } else { (&keys[j], &keys[i]) };
+            if !asked(a, b) {
+                return Some((a.clone(), b.clone()));
+            }
+        }
+    }
+    None
 }
 
 impl App {
     /// Re-reads the taskbar theme and TaskbarOffset (start-up and WM_SETTINGCHANGE only).
     fn refresh_settings(&mut self) {
+        settings::forget_obsolete_merges(SETTINGS_KEY);
         self.topbar = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TopbarMode").unwrap_or_else(|| match std::env::var("BH_TOPBAR_PREVIEW").as_deref() { Ok("left") => 1, Ok("right") => 2, _ => 0 }).min(2);
         self.topbar_margin = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TopbarMargin").unwrap_or(16).min(160);
         self.topbar_hide_fullscreen = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TopbarHideFullscreen").is_none_or(|v| v != 0);
@@ -6663,7 +6867,12 @@ unsafe fn show_menu(from: Option<HWND>) {
                     if let Some((dev, target)) = settings::decode_merge_id(id)
                         && let (Some(a), Some(b)) = (devices.get(dev), devices.get(target))
                     {
-                        join_devices(a, b);
+                        // The menu hides Join on joined devices; a stale command must not rejoin
+                        // them either. Only Separate is offered until they are apart again.
+                        let merged = settings::merged_targets(SETTINGS_KEY);
+                        if !settings::is_merged(&merged, &a.key) && !settings::is_merged(&merged, &b.key) {
+                            join_devices(a, b);
+                        }
                     }
                 }
                 id => {
@@ -6852,9 +7061,14 @@ fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[De
             }
         }
         DeviceAction::Unmerge => separate_device(&d.key),
+        DeviceAction::ToggleSameNamePrompt => {
+            settings::set_same_name_prompt(SETTINGS_KEY, !settings::same_name_prompt(SETTINGS_KEY));
+            with_app(|a| a.paint());
+        }
         DeviceAction::CustomIcon => {
             let Some(main) = with_app(|a| a.main) else { return };
             let Some(path) = (unsafe { choose_icon(main) }) else { return };
+            batteryhub::custom_icon::forget(&path); // the file may have changed since it failed
             if batteryhub::custom_icon::load(&path, 64).is_none() {
                 message(main, &tr("The file could not be read as an image."), MB_ICONWARNING);
                 return;
@@ -6882,7 +7096,7 @@ fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[De
 fn join_devices(from: &DeviceStatus, to: &DeviceStatus) {
     let Some(main) = with_app(|a| a.main) else { return };
     let question = trf(
-        "Join \"{a}\" and \"{b}\" as one device?\n\nTheir battery history and settings are combined under \"{b}\". Both connections then show one device. They can be separated again from the device menu; the combined history stays together.",
+        "Join \"{a}\" and \"{b}\" as one device?\n\nTheir battery history and settings are combined under \"{b}\". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history.",
         &[("a", &from.name), ("b", &to.name)],
     );
     let answer = unsafe {
@@ -6893,9 +7107,33 @@ fn join_devices(from: &DeviceStatus, to: &DeviceStatus) {
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
-    if answer != IDYES {
-        return;
+    if answer == IDYES {
+        perform_join(from, to);
     }
+}
+
+/// The one-time offer found by a poll. It is marked as made before the question, so a "No", a
+/// closed dialog or a crash afterwards cannot bring it back. `join_devices` then asks the same
+/// question a user gets from the menu, without a second confirmation.
+fn on_same_name_prompt() {
+    let Some((a, b)) = with_app(|app| app.duplicate_prompt.take()).flatten() else {
+        return;
+    };
+    settings::mark_duplicate_prompt_asked(SETTINGS_KEY, &a, &b);
+    let Some(statuses) = with_app(|app| {
+        (
+            app.devices.get(&a).map(|t| t.status.clone()),
+            app.devices.get(&b).map(|t| t.status.clone()),
+        )
+    }) else {
+        return;
+    };
+    if let (Some(from), Some(to)) = statuses {
+        join_devices(&from, &to);
+    }
+}
+
+fn perform_join(from: &DeviceStatus, to: &DeviceStatus) {
     with_app(|a| {
         a.save_history_now();
         a.history.merge_series(&from.key, &to.key, batteryhub::history::gap_limit(refresh_minutes()));
@@ -6905,17 +7143,36 @@ fn join_devices(from: &DeviceStatus, to: &DeviceStatus) {
     });
     settings::move_device_settings(SETTINGS_KEY, &from.key, &to.key);
     settings::set_merged(SETTINGS_KEY, &from.key, &to.key);
+    settings::clear_separated(SETTINGS_KEY, &from.key);
+    settings::clear_separated(SETTINGS_KEY, &to.key);
     reload_after_merge();
 }
 
-/// Undoes a join for future readings (#644). The combined history stays under the kept key.
-/// The menu entry is on the kept device, so clear every connection joined into it as well.
+/// Undoes a join for future readings (#644). The menu entry is on the kept device, so clear every
+/// connection joined into it. Both connections get an invisible "already separated" mark, and all
+/// their measurements are dropped: a chart spanning the joined and separated readings is nonsense.
 fn separate_device(key: &str) {
     let map = settings::merged_targets(SETTINGS_KEY);
-    for member in settings::merged_members(&map, key) {
-        settings::clear_merged(SETTINGS_KEY, &member);
+    let mut keys = settings::merged_members(&map, key);
+    if keys.is_empty() {
+        return; // the hidden mark already stopped a repeated separation
     }
+    if !keys.iter().any(|k| k == key) {
+        keys.push(key.to_string());
+    }
+    for member in &keys {
+        settings::clear_merged(SETTINGS_KEY, member);
+    }
+    settings::mark_separated(SETTINGS_KEY, &keys);
+    with_app(|a| {
+        for k in &keys {
+            a.reset_history(k);
+        }
+    });
     reload_after_merge();
+    // The joined connection was removed from the strip while merged. Read again right away so both
+    // devices appear at once instead of waiting for the next interval.
+    with_app(|a| a.manual_refresh(true));
 }
 
 fn reload_after_merge() {
@@ -7325,6 +7582,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 trim_memory();
                 LRESULT(0)
             }
+            WM_SAME_NAME_PROMPT => {
+                on_same_name_prompt();
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_CARD => {
                 // Animation frames: no memory trim here (it runs ~60 times a second for 0.15 s).
                 with_app(|a| a.card_step());
@@ -7729,6 +7990,26 @@ mod tests {
     }
 
     #[test]
+    fn same_name_offer_is_made_once_per_pair() {
+        let keys = vec!["b".to_string(), "a".to_string(), "c".to_string()];
+        assert_eq!(first_unasked_pair(&keys, |_, _| false), Some(("a".into(), "b".into())));
+        assert_eq!(
+            first_unasked_pair(&keys, |a, b| a == "a" && b == "b"),
+            Some(("b".into(), "c".into()))
+        );
+        assert_eq!(first_unasked_pair(&keys, |_, _| true), None);
+        assert_eq!(first_unasked_pair(&keys[..1], |_, _| false), None);
+    }
+
+    #[test]
+    fn stale_room_answer_is_forgotten_when_placement_is_skipped() {
+        let app = App::default();
+        app.rooms.borrow_mut().insert(42, false);
+        app.forget_room(HWND(42 as *mut _));
+        assert!(app.rooms.borrow().is_empty());
+    }
+
+    #[test]
     fn old_click_mode_is_a_normal_hover_card() {
         assert_eq!(hover_card_mode(settings::HoverMode::Click), settings::HoverMode::Card);
         assert_eq!(hover_card_mode(settings::HoverMode::Tip), settings::HoverMode::Tip);
@@ -7764,6 +8045,35 @@ mod tests {
             assert_eq!(App::ring_power_color(&dev(100, true, false), light), ui::full_color(light));
             assert_eq!(App::ring_power_color(&dev(100, true, true), light), ui::full_color(light));
         }
+    }
+
+    #[test]
+    fn ring_colour_animates_charging_to_full_and_full_straight_to_normal() {
+        let light = false;
+        let base = rgb(255, 255, 255);
+        let t0 = Instant::now();
+        let half = t0 + std::time::Duration::from_millis(500);
+        let mut app = App::default();
+        let d = DeviceStatus { connected: true, percent: 100, charging: false, ..Default::default() };
+
+        // Unplug from 100%: blue -> white, with no green stop on the way.
+        app.ring_charge.insert("k".into(), RingAnim { at: t0, from: RingPower::Full, to: RingPower::Off });
+        assert_eq!(app.ring_color("k", &d, light, base, t0, true), ui::full_color(light));
+        let mid = app.ring_color("k", &d, light, base, half, true);
+        let (r, _, b) = split(mid);
+        assert!(b > 200 && r > 100, "expected a blue-to-white blend, got {mid:?}");
+        assert_ne!(mid, ui::charging_color(light));
+        let (open, _, animating) = app.ring_charge_state("k", false, 100, half);
+        assert!(animating && open > 0.0 && open < 1.0);
+
+        // Reaching 100% while still on power only fades green -> blue; the arc stays open.
+        app.ring_charge.insert("k".into(), RingAnim { at: t0, from: RingPower::Charging, to: RingPower::Full });
+        let (open, _, animating) = app.ring_charge_state("k", true, 100, half);
+        assert!(animating);
+        assert_eq!(open, 1.0);
+        let mid = app.ring_color("k", &d, light, base, half, true);
+        let (_, g, b) = split(mid);
+        assert!(g > 150 && b > 150);
     }
 
     #[test]
@@ -7840,6 +8150,7 @@ mod tests {
         }
         assert!(x1 >= x0 && y1 >= y0);
         assert!(((x0 + x1 + 1) - 28).abs() <= 1); // centred on the ring's vertical axis
+        assert!(y1 <= 6); // lifted 1 px into the top gap; the thinnest tip is clipped
         assert!(y1 < 10); // up in the top gap, not over the device icon in the middle
         assert_eq!(open.a[2 * 28 + 14], 0); // the top arc is gone
         assert!(open.a[14 * 28 + 25] > 128); // 95% still fills the rest of the ring
@@ -7866,6 +8177,119 @@ mod tests {
         let (_, arc) = ring_masks_with(&icon, 28, 2.5, f, RING_GAP, 1.0);
         assert!(arc.a[14 * 28 + 25] > 128); // right-hand side is filled
         assert_eq!(arc.a[6 * 28 + 7], 0); // the left end is not: it reads as 87%, not 100%
+    }
+
+    /// A speaker on the strip at `percent`.
+    fn speaker(percent: i32) -> DeviceStatus {
+        DeviceStatus { key: "test:speaker".into(), name: "Speaker".into(), via: "Bluetooth".into(), kind: DeviceKind::Speaker, percent, ..Default::default() }
+    }
+
+    /// The strip's pieces for one device at 100 % scale.
+    fn pieces_of(app: &mut App, d: DeviceStatus) -> Vec<Piece> {
+        let item = Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
+        app.pieces(&[item], 1.0, false)
+    }
+
+    #[test]
+    fn ring_style_marks_an_unknown_level() {
+        let mut app = App { ring: true, ..Default::default() };
+        // On power too: still no bolt, arc or power colour.
+        let on_power = DeviceStatus { charging: true, ..speaker(-1) };
+        for d in [speaker(-1), on_power] {
+            let p = pieces_of(&mut app, d);
+            assert_eq!(p.len(), 2); // the ring and the "?", no bolt
+            assert_eq!((p[0].m.w, p[0].m.h), (28, 28));
+            let top = p[0].m.a[2 * 28 + 14];
+            assert!(top > 0 && top < 128); // a closed, faint ring
+            assert!(p[0].second.is_none()); // with nothing filled
+            assert_eq!(p[0].color, rgb(255, 255, 255));
+            let (_, _, text, _) = app.strip_fonts(1.0);
+            let q = mask("?", text, false);
+            assert!(q.a.iter().any(|&a| a > 0));
+            assert_eq!(p[1].m.a, q.a);
+        }
+        // A coarse level is shown instead of the "?".
+        let p = pieces_of(&mut app, DeviceStatus { level_text: "Low".into(), ..speaker(-1) });
+        let (_, _, text, _) = app.strip_fonts(1.0);
+        assert_eq!(p[1].m.a, mask("Low", text, false).a);
+        // The connection mark follows, as it follows a known level's ring.
+        app.connection_icons = true;
+        let p = pieces_of(&mut app, speaker(-1));
+        assert_eq!(p.len(), 3);
+        assert_eq!((p[2].color, p[2].gap_after), (BADGE_GRAY, 0));
+    }
+
+    #[test]
+    fn ring_style_fills_a_speaker_with_a_level() {
+        let mut app = App { ring: true, ..Default::default() };
+        for percent in [60, 100] {
+            let p = pieces_of(&mut app, speaker(percent));
+            assert_eq!(p.len(), 1);
+            let (arc, _) = p[0].second.as_ref().unwrap();
+            assert!(arc.a[14 * 28 + 25] > 128);
+        }
+    }
+
+    #[test]
+    fn unknown_level_without_ring_style_is_icon_and_question_mark() {
+        let mut app = App::default();
+        let p = pieces_of(&mut app, speaker(-1));
+        assert_eq!(p.len(), 2);
+        let (icons, _, text, _) = app.strip_fonts(1.0);
+        assert_eq!(p[0].m.a, device_icon(&speaker(-1), icons, false).a);
+        assert_eq!(p[1].m.a, mask("?", text, false).a);
+    }
+
+    #[test]
+    fn a_quick_read_keeps_the_other_connection_of_a_joined_device() {
+        let receiver = Some((1, 2));
+        let reading = |hw, connected, percent| DeviceStatus { key: "bt".into(), hw, connected, percent, ..Default::default() };
+        let mut app = App { merged: [("usb".to_string(), "bt".to_string())].into(), ..Default::default() };
+        let show = |app: &mut App, s: DeviceStatus| {
+            app.devices.insert("bt".into(), Tracked { status: s, seen: Instant::now(), reported: String::new() });
+        };
+        let quick = |app: &mut App, s: DeviceStatus| {
+            let mut fresh = vec![s];
+            app.keep_other_connections(&mut fresh);
+            fresh.len()
+        };
+        // Shown over Bluetooth: the receiver that is off says nothing about it.
+        show(&mut app, reading(None, true, 50));
+        assert_eq!(quick(&mut app, reading(receiver, false, -1)), 0);
+        assert_eq!(quick(&mut app, reading(receiver, true, -1)), 0);
+        assert_eq!(quick(&mut app, reading(receiver, true, 60)), 1);
+        assert!(!app.pending_change);
+        // Shown through the receiver: it counts, and going off asks for a full read.
+        show(&mut app, reading(receiver, true, 60));
+        assert_eq!(quick(&mut app, reading(receiver, false, -1)), 1);
+        assert!(app.pending_change);
+    }
+
+    #[test]
+    fn a_custom_icon_keeps_its_shape_and_is_dimmed_once() {
+        use batteryhub::custom_icon::Sprite;
+        // One opaque pixel, one clear one.
+        let sprite = Sprite { w: 2, h: 1, px: vec![0xFFFF_0000, 0] };
+        let p = rgba_piece(None, sprite.clone(), rgb(255, 255, 255), 120, 0);
+        assert_eq!(p.m.a, [255, 0]); // the glow follows the image, not its square
+        assert_eq!((p.color, p.alpha), (rgb(255, 255, 255), 120));
+        let icon = Mask { w: 2, h: 1, a: vec![255; 2] };
+        let (base, arc) = ring_masks_with(&icon, 28, 2.5, 1.0, 0.0, 1.0);
+        let px = compose_ring(&base, &arc, &sprite, rgb(255, 255, 255), rgb(0, 255, 0));
+        assert_eq!(px[14 * 28 + 25], 0xFF00_FF00); // the filled ring, fully opaque
+    }
+
+    #[test]
+    fn unknown_level_starts_no_ring_animation() {
+        let mut app = App { ring: true, ..Default::default() };
+        let charging = |percent| DeviceStatus { charging: true, ..speaker(percent) };
+        app.track_ring_power(&charging(-1), Instant::now());
+        assert!(app.ring_charge.is_empty());
+        app.track_ring_power(&charging(50), Instant::now());
+        assert_eq!(app.ring_charge.len(), 1);
+        // The level gets lost while an animation runs: it is dropped.
+        app.track_ring_power(&charging(-1), Instant::now());
+        assert!(app.ring_charge.is_empty());
     }
 
     #[test]

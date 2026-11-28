@@ -3,6 +3,15 @@
 @name = ไทย
 @decimal = .
 
+# Island fork: top bar placement
+Top bar - left = Top bar - left
+Top bar - right = Top bar - right
+Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
+Increase edge margin ({px} px) = Increase edge margin ({px} px)
+Hide top bar in fullscreen = Hide top bar in fullscreen
+Display location = Display location
+Taskbar = Taskbar
+
 1 hour = 1 ชั่วโมง
 1 minute = 1 นาที
 10 minutes = 10 นาที
@@ -134,8 +143,9 @@ Sep = ก.ย.
 Show as notification-area icons (Windows arranges them) = แสดงเป็นไอคอนในพื้นที่แจ้งเตือน (Windows จัดวางให้)
 Show connection icons = แสดงไอคอนการเชื่อมต่อ
 Separate the connections again = แยกการเชื่อมต่ออีกครั้ง
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = รวม "{a}" และ "{b}" เป็นอุปกรณ์เดียวหรือไม่?\n\nประวัติแบตเตอรี่และการตั้งค่าจะถูกรวมภายใต้ "{b}" การเชื่อมต่อทั้งสองจะแสดงเป็นอุปกรณ์เดียว สามารถแยกอีกครั้งจากเมนูอุปกรณ์ได้ ประวัติที่รวมแล้วจะยังคงอยู่
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = รวม "{a}" และ "{b}" เป็นอุปกรณ์เดียวหรือไม่?\n\nประวัติแบตเตอรี่และการตั้งค่าจะถูกรวมภายใต้ "{b}" การเชื่อมต่อทั้งสองจะแสดงเป็นอุปกรณ์เดียว สามารถแยกอีกครั้งจากเมนูอุปกรณ์ได้ แต่การแยกจะลบประวัติแบตเตอรี่
 Join with another connection = รวมกับการเชื่อมต่ออื่น
+Ask to join devices with the same name = ถามว่าควรรวมอุปกรณ์ที่มีชื่อเดียวกันหรือไม่
 Show on the taskbar = แสดงบนทาสก์บาร์
 Show widget on = แสดงวิดเจ็ตบน
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = แสดงบนทาสก์บาร์และใน BatteryHub ตัวอุปกรณ์ยังคงใช้ชื่อของตัวเอง ("{name}")
@@ -286,11 +296,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = ปิดการสะท้อนวิดเจ็ตอื่นแล้ว\n\nตอนนี้วิดเจ็ตของแต่ละแถบงานแยกกัน: คลิกขวาที่วิดเจ็ตบนจอภาพเพื่อเปลี่ยนตำแหน่งและความสูงที่นั่น และลากอุปกรณ์ให้อยู่ในลำดับของตัวเอง สิ่งที่ตั้งค่าบนแถบงานหนึ่งจะไม่เปลี่ยนแถบอื่นอีกต่อไป วิดเจ็ตแต่ละตัวเริ่มจากตำแหน่งปัจจุบัน
 Not enough room on the taskbar of {monitor} = แถบงานของ {monitor} มีที่ว่างไม่พอ
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = วิดเจ็ตจะซ่อนบนแถบงานนั้นจนกว่าจะมีที่ว่างอีกครั้ง คุณยังย้ายได้: คลิกขวาที่วิดเจ็ต → ตำแหน่งวิดเจ็ต
-
-Top bar - left = Top bar - left
-Top bar - right = Top bar - right
-Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
-Increase edge margin ({px} px) = Increase edge margin ({px} px)
-Hide top bar in fullscreen = Hide top bar in fullscreen
-Display location = Display location
-Taskbar = Taskbar
+Speaker = ลำโพง

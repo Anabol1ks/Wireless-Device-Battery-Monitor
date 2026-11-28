@@ -3,6 +3,15 @@
 @name = Русский
 @decimal = ,
 
+# Island fork: top bar placement
+Top bar - left = Верхняя полоса — слева
+Top bar - right = Верхняя полоса — справа
+Decrease edge margin ({px} px) = Уменьшить отступ от края ({px} px)
+Increase edge margin ({px} px) = Увеличить отступ от края ({px} px)
+Hide top bar in fullscreen = Скрывать верхнюю полосу в полноэкранном режиме
+Display location = Расположение виджета
+Taskbar = Панель задач
+
 1 hour = 1 час
 1 minute = 1 минута
 10 minutes = 10 минут
@@ -134,8 +143,9 @@ Sep = сен
 Show as notification-area icons (Windows arranges them) = Показывать значками в области уведомлений (их располагает Windows)
 Show connection icons = Показывать значки подключения
 Separate the connections again = Снова разделить подключения
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = Объединить «{a}» и «{b}» в одно устройство?\n\nИстория заряда и настройки будут объединены под «{b}». Оба подключения будут показывать одно устройство. Позже их можно разделить через меню устройства; объединённая история сохранится.
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = Объединить «{a}» и «{b}» в одно устройство?\n\nИстория заряда и настройки будут объединены под «{b}». Оба подключения будут показывать одно устройство. Позже их можно разделить через меню устройства, но при разделении история заряда будет удалена.
 Join with another connection = Объединить с другим подключением
+Ask to join devices with the same name = Спрашивать об объединении устройств с одинаковым именем
 Show on the taskbar = Показывать на панели задач
 Show widget on = Показывать виджет на
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = Отображается на панели задач и в BatteryHub. Само устройство сохраняет своё имя («{name}»).
@@ -286,11 +296,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = Зеркалирование других виджетов выключено.\n\nВиджет каждой панели задач теперь сам по себе: щёлкните правой кнопкой по виджету на мониторе, чтобы изменить там его положение и высоту, и перетащите его устройства в собственном порядке. То, что вы настроите на одной панели, больше не меняет остальные. Каждый виджет начинает с того места, где он сейчас.
 Not enough room on the taskbar of {monitor} = Недостаточно места на панели задач: {monitor}
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = Виджет скрыт на этой панели, пока не освободится место. Его можно и переместить: щёлкните по нему правой кнопкой → Положение виджета.
-
-Top bar - left = Верхняя полоса — слева
-Top bar - right = Верхняя полоса — справа
-Decrease edge margin ({px} px) = Уменьшить отступ от края ({px} px)
-Increase edge margin ({px} px) = Увеличить отступ от края ({px} px)
-Hide top bar in fullscreen = Скрывать верхнюю полосу в полноэкранном режиме
-Display location = Расположение виджета
-Taskbar = Панель задач
+Speaker = Динамик

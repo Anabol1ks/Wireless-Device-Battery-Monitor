@@ -4,6 +4,15 @@
 @name = English
 @decimal = .
 
+# Island fork: top bar placement
+Top bar - left = Top bar - left
+Top bar - right = Top bar - right
+Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
+Increase edge margin ({px} px) = Increase edge margin ({px} px)
+Hide top bar in fullscreen = Hide top bar in fullscreen
+Display location = Display location
+Taskbar = Taskbar
+
 1 hour = 1 hour
 1 minute = 1 minute
 10 minutes = 10 minutes
@@ -135,8 +144,9 @@ Sep = Sep
 Show as notification-area icons (Windows arranges them) = Show as notification-area icons (Windows arranges them)
 Show connection icons = Show connection icons
 Separate the connections again = Separate the connections again
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together.
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history.
 Join with another connection = Join with another connection
+Ask to join devices with the same name = Ask to join devices with the same name
 Show on the taskbar = Show on the taskbar
 Show widget on = Show widget on
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}").
@@ -287,11 +297,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now.
 Not enough room on the taskbar of {monitor} = Not enough room on the taskbar of {monitor}
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position.
-
-Top bar - left = Top bar - left
-Top bar - right = Top bar - right
-Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
-Increase edge margin ({px} px) = Increase edge margin ({px} px)
-Hide top bar in fullscreen = Hide top bar in fullscreen
-Display location = Display location
-Taskbar = Taskbar
+Speaker = Speaker

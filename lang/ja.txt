@@ -3,6 +3,15 @@
 @name = 日本語
 @decimal = .
 
+# Island fork: top bar placement
+Top bar - left = Top bar - left
+Top bar - right = Top bar - right
+Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
+Increase edge margin ({px} px) = Increase edge margin ({px} px)
+Hide top bar in fullscreen = Hide top bar in fullscreen
+Display location = Display location
+Taskbar = Taskbar
+
 1 hour = 1 時間
 1 minute = 1 分
 10 minutes = 10 分
@@ -134,8 +143,9 @@ Sep = 9月
 Show as notification-area icons (Windows arranges them) = 通知領域のアイコンとして表示 (Windows が配置)
 Show connection icons = 接続アイコンを表示
 Separate the connections again = 接続を再び分離
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = 「{a}」と「{b}」を1つのデバイスとして統合しますか？\n\nバッテリー履歴と設定は「{b}」の下に統合されます。両方の接続は1つのデバイスとして表示されます。デバイスのメニューから再度分離できます。統合された履歴は保持されます。
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = 「{a}」と「{b}」を1つのデバイスとして統合しますか？\n\nバッテリー履歴と設定は「{b}」の下に統合されます。両方の接続は1つのデバイスとして表示されます。デバイスのメニューから再度分離できますが、分離するとバッテリー履歴は削除されます。
 Join with another connection = 別の接続と統合
+Ask to join devices with the same name = 同名のデバイスを統合するか確認する
 Show on the taskbar = タスクバーに表示
 Show widget on = ウィジェットの表示先
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = タスクバーと BatteryHub に表示されます。デバイス自体の名前 ("{name}") は変わりません。
@@ -286,11 +296,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = 「他のウィジェットと同じにする」がオフです。\n\n各タスク バーのウィジェットは独立しました。モニターのウィジェットを右クリックすると、そこでの位置と高さを変えられます。デバイスはそれぞれ独自の順序にドラッグできます。1 つのタスク バーでの設定は、ほかのタスク バーを変えなくなります。各ウィジェットは今の場所から始まります。
 Not enough room on the taskbar of {monitor} = {monitor} のタスク バーに十分な空きがありません
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = 空きができるまで、そのタスク バーではウィジェットを非表示にします。移動することもできます: ウィジェットを右クリック → ウィジェットの位置。
-
-Top bar - left = Top bar - left
-Top bar - right = Top bar - right
-Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
-Increase edge margin ({px} px) = Increase edge margin ({px} px)
-Hide top bar in fullscreen = Hide top bar in fullscreen
-Display location = Display location
-Taskbar = Taskbar
+Speaker = スピーカー

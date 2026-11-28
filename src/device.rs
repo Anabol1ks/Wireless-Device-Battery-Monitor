@@ -17,6 +17,8 @@ pub enum DeviceKind {
     Microphone,
     /// In-ear headphones (a left and a right bud).
     Earbuds,
+    /// A speaker (e.g. a portable Bluetooth box). Append new kinds: this is serialised by number.
+    Speaker,
 }
 
 impl DeviceKind {
@@ -25,6 +27,7 @@ impl DeviceKind {
         match self {
             DeviceKind::Mouse => '\u{E962}',
             DeviceKind::Headset | DeviceKind::Earbuds => '\u{E7F6}',
+            DeviceKind::Speaker => '\u{E7F5}',
             DeviceKind::Keyboard => '\u{E765}',
             DeviceKind::Gamepad => '\u{E7FC}',
             DeviceKind::Phone => '\u{E8EA}',
@@ -47,6 +50,7 @@ impl DeviceKind {
             DeviceKind::Phone => n_("Phone"),
             DeviceKind::Microphone => n_("Microphone"),
             DeviceKind::Earbuds => n_("Earbuds"),
+            DeviceKind::Speaker => n_("Speaker"),
             DeviceKind::Other => n_("Device"),
         }
     }
@@ -303,6 +307,12 @@ struct HidCache {
 /// through the normal chain.
 const NEVER_TOUCH: [(u16, u16); 1] = [(0x046D, 0x0ACB)];
 
+/// Hidden from the shared chain, but its owning driver reads it directly, so a quick poll must
+/// still reach it. Otherwise the device vanishes from every quick read and is marked asleep.
+fn driver_reads_directly(ids: &[(u16, u16)]) -> bool {
+    ids.iter().any(|id| NEVER_TOUCH.contains(id))
+}
+
 fn hid_collections(rescan: bool) -> Vec<HidColl> {
     let mut cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let paths = hid::interface_paths();
@@ -341,7 +351,10 @@ pub fn is_ignored(vid: u16, pid: u16) -> bool {
 /// Bluetooth, BLE and XInput are not touched.
 pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     let colls: Vec<HidColl> = hid_collections(false).into_iter().filter(|c| ids.contains(&(c.vid, c.pid)) && !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
-    if colls.is_empty() {
+    // A NEVER_TOUCH product is reached by its owning driver through `colls_of`, not through this
+    // context. Without it there would be no quick reading at all: the taskbar would mark the device
+    // asleep every few seconds even while it is on (the old G435 dongle).
+    if colls.is_empty() && !driver_reads_directly(ids) {
         return Vec::new();
     }
     let mut ctx = PollContext { colls, ..Default::default() };
@@ -398,7 +411,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::barracuda_x::poll(&mut ctx);
     drivers::hyperx_cloud2::poll(&mut ctx);
     drivers::rawm::poll(&mut ctx);
-    drivers::rapoo::poll_quick(&mut ctx); // short passive listen only; the full read waits for report 07
+    drivers::rapoo::poll_quick(&mut ctx); // short listen; the full read waits for report 07, and the VT3SE is asked briefly
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
@@ -414,10 +427,14 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::gamesir::poll(&mut ctx);
     drivers::sinowealth::poll(&mut ctx);
     drivers::endgame_4k::poll(&mut ctx);
+    drivers::endgame_we::poll(&mut ctx);
+    drivers::hyperx_haste::poll(&mut ctx);
+    drivers::vaxee::poll(&mut ctx);
     drivers::mchose_glw::poll(&mut ctx);
     drivers::mchose_g3::poll(&mut ctx);
     drivers::ajazz_aj179::poll(&mut ctx);
     drivers::ajazz_8k::poll(&mut ctx);
+    drivers::ajazz_aj200p::poll(&mut ctx);
     drivers::aula_hub::poll(&mut ctx);
     drivers::mchose_x9::poll(&mut ctx);
     drivers::mchose_v9pro2::poll(&mut ctx);
@@ -596,10 +613,14 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::gamesir::poll(&mut ctx);
     drivers::sinowealth::poll(&mut ctx);
     drivers::endgame_4k::poll(&mut ctx);
+    drivers::endgame_we::poll(&mut ctx);
+    drivers::hyperx_haste::poll(&mut ctx);
+    drivers::vaxee::poll(&mut ctx);
     drivers::mchose_glw::poll(&mut ctx);
     drivers::mchose_g3::poll(&mut ctx);
     drivers::ajazz_aj179::poll(&mut ctx);
     drivers::ajazz_8k::poll(&mut ctx);
+    drivers::ajazz_aj200p::poll(&mut ctx);
     drivers::aula_hub::poll(&mut ctx);
     drivers::mchose_x9::poll(&mut ctx);
     drivers::mchose_v9pro2::poll(&mut ctx);
@@ -617,6 +638,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::eweadn_x23::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::steam::poll(&mut ctx); // listen-only; up to 5 s per live puck slot on a full read
+    drivers::moto_buds::poll(&mut ctx);
     drivers::airpods::poll(&mut ctx);
     drivers::bluetooth::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
@@ -655,6 +677,13 @@ mod missing_tests {
         assert_eq!(b.weaker(), Some((40, true)));
         assert_eq!(Buds { left: -1, right: 70, ..Default::default() }.weaker(), Some((70, false)));
         assert_eq!(Buds { left: -1, right: -1, ..Default::default() }.weaker(), None);
+    }
+
+    #[test]
+    fn a_driver_owned_dongle_still_needs_quick_reads() {
+        assert!(driver_reads_directly(&[(0x046D, 0x0ACB)]));
+        assert!(!driver_reads_directly(&[(0x046D, 0x0ADF)]));
+        assert!(!driver_reads_directly(&[]));
     }
 
     #[test]

@@ -3,6 +3,15 @@
 @name = Bahasa Indonesia
 @decimal = ,
 
+# Island fork: top bar placement
+Top bar - left = Top bar - left
+Top bar - right = Top bar - right
+Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
+Increase edge margin ({px} px) = Increase edge margin ({px} px)
+Hide top bar in fullscreen = Hide top bar in fullscreen
+Display location = Display location
+Taskbar = Taskbar
+
 1 hour = 1 jam
 1 minute = 1 menit
 10 minutes = 10 menit
@@ -134,8 +143,9 @@ Sep = Sep
 Show as notification-area icons (Windows arranges them) = Tampilkan sebagai ikon area notifikasi (ditata oleh Windows)
 Show connection icons = Tampilkan ikon koneksi
 Separate the connections again = Pisahkan kembali koneksi
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = Gabungkan "{a}" dan "{b}" sebagai satu perangkat?\n\nRiwayat baterai dan pengaturannya digabung di bawah "{b}". Kedua koneksi lalu menampilkan satu perangkat. Anda dapat memisahkannya lagi dari menu perangkat; riwayat gabungan tetap tersimpan.
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = Gabungkan "{a}" dan "{b}" sebagai satu perangkat?\n\nRiwayat baterai dan pengaturannya digabung di bawah "{b}". Kedua koneksi lalu menampilkan satu perangkat. Anda dapat memisahkannya lagi dari menu perangkat, tetapi pemisahan akan menghapus riwayat baterainya.
 Join with another connection = Gabung dengan koneksi lain
+Ask to join devices with the same name = Tanyakan untuk menggabungkan perangkat dengan nama yang sama
 Show on the taskbar = Tampilkan di taskbar
 Show widget on = Tampilkan widget di
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = Ditampilkan di taskbar dan di BatteryHub. Perangkat itu sendiri tetap memakai namanya ("{name}").
@@ -286,11 +296,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = Cerminkan widget lain nonaktif.\n\nWidget setiap taskbar kini berdiri sendiri: klik kanan widget di sebuah monitor untuk mengubah posisi dan tingginya di sana, dan seret perangkatnya ke urutannya sendiri. Pengaturan di satu taskbar tidak lagi mengubah yang lain. Setiap widget mulai dari tempatnya sekarang.
 Not enough room on the taskbar of {monitor} = Tidak cukup ruang di taskbar {monitor}
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = Widget disembunyikan di taskbar itu sampai ada ruang lagi. Anda juga bisa memindahkannya: klik kanan → Posisi widget.
-
-Top bar - left = Top bar - left
-Top bar - right = Top bar - right
-Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
-Increase edge margin ({px} px) = Increase edge margin ({px} px)
-Hide top bar in fullscreen = Hide top bar in fullscreen
-Display location = Display location
-Taskbar = Taskbar
+Speaker = Speaker

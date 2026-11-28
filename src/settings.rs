@@ -20,6 +20,7 @@ use crate::device::{DeviceKind, DeviceStatus};
 use crate::i18n::{n_, tr, trf};
 use crate::install::{self as inst, HKCU};
 use crate::ui::{MenuIcons, glyph};
+use crate::util;
 
 /// The levels offered in the menus.
 pub const THRESHOLDS: [i32; 7] = [50, 40, 30, 20, 15, 10, 5];
@@ -437,8 +438,8 @@ pub fn with_new_first(saved: &[String], new: &[String]) -> Vec<String> {
 pub const FORGET_SECS: u64 = crate::history::KEEP_SECS;
 
 /// Per-device settings, by subkey (a value per device key).
-const DEVICE_SUBKEYS: [&str; 17] =
-    ["Order", "Names", "Hidden", "Thresholds", "Warn5", "RedIcon", "IconColor", "IconFile", "Hover", "CardOnClick", "CardDismiss", "CardChart", "CardTime", "BatteryOnly", "RiseCharging", "Glow", "Merged"];
+const DEVICE_SUBKEYS: [&str; 18] =
+    ["Order", "Names", "Hidden", "Thresholds", "Warn5", "RedIcon", "IconColor", "IconFile", "Hover", "CardOnClick", "CardDismiss", "CardChart", "CardTime", "BatteryOnly", "RiseCharging", "Glow", "Merged", "Separated"];
 
 /// Deletes every setting BatteryHub keeps for one device (name, order, warning levels, colours,
 /// hover, when it was last seen and what it was): "Delete device" in the dashboard.
@@ -446,6 +447,12 @@ pub fn forget_device(settings_key: &str, device_key: &str) {
     for name in DEVICE_SUBKEYS.iter().chain(["Seen", "Known"].iter()) {
         if let Some(k) = inst::open(HKCU, &sub(settings_key, name), true) {
             k.delete_value(device_key);
+        }
+    }
+    // Connections joined into it have no device to be read as any more.
+    for (member, target) in merged_targets(settings_key) {
+        if target == device_key {
+            clear_merged(settings_key, &member);
         }
     }
 }
@@ -481,6 +488,25 @@ pub fn clear_merged(settings_key: &str, member: &str) -> bool {
     })
 }
 
+/// The AJ139 cable was once joined to the receiver by hand. The driver now emits them as one
+/// device, so a left-over value only adds a phantom "Separate" entry (and can mix old histories).
+fn obsolete_merge(member: &str, target: &str) -> bool {
+    member == "ajazz139:a8a4:2255" && target == "ajazz139:a8a5:2255"
+}
+
+/// Drops joins that the driver has made unnecessary. Called on every settings refresh; a user who
+/// deliberately joins two other connections is never touched.
+pub fn forget_obsolete_merges(settings_key: &str) {
+    let Some(k) = inst::open(HKCU, &sub(settings_key, "Merged"), true) else {
+        return;
+    };
+    for (name, ty, data) in k.values() {
+        if ty == 1 && obsolete_merge(&name, data.trim()) {
+            let _ = k.delete_value(&name);
+        }
+    }
+}
+
 /// The key under which readings of `key` belong. Chains and cycles are resolved to one root.
 pub fn resolve_merged(map: &HashMap<String, String>, key: &str) -> String {
     let mut cur = key.to_string();
@@ -503,6 +529,59 @@ pub fn is_merged(map: &HashMap<String, String>, key: &str) -> bool {
 /// Registry values to delete to separate `key`: itself and every connection joined into it.
 pub fn merged_members(map: &HashMap<String, String>, key: &str) -> Vec<String> {
     map.iter().filter(|(member, target)| *member == key || *target == key).map(|(member, _)| member.clone()).collect()
+}
+
+/// Invisible per-device mark left after a join is undone. It keeps "Separate" from being offered
+/// again on a device that is already apart; it is never shown in the UI.
+pub fn mark_separated(settings_key: &str, keys: &[String]) {
+    if let Some(k) = inst::create(HKCU, &sub(settings_key, "Separated")) {
+        for key in keys {
+            let _ = k.set_string(key, "1");
+        }
+    }
+}
+
+pub fn was_separated(settings_key: &str, key: &str) -> bool {
+    inst::open(HKCU, &sub(settings_key, "Separated"), false).and_then(|k| k.get(key)).as_deref() == Some("1")
+}
+
+pub fn clear_separated(settings_key: &str, key: &str) {
+    if let Some(k) = inst::open(HKCU, &sub(settings_key, "Separated"), true) {
+        let _ = k.delete_value(key);
+    }
+}
+
+// ---- one-time offer to join same-named connections ---------------------------------------------
+
+/// Global switch behind the device menu item. On by default; only the offer is switched off, an
+/// explicit "Join with another connection" always stays available.
+pub fn same_name_prompt(settings_key: &str) -> bool {
+    util::reg_get_dword(settings_key, "SameNameJoinPrompt").unwrap_or(1) != 0
+}
+
+pub fn set_same_name_prompt(settings_key: &str, on: bool) -> bool {
+    inst::create(HKCU, settings_key).is_some_and(|k| k.set_dword("SameNameJoinPrompt", on as u32))
+}
+
+/// Stable name of a pair, whatever order the two connections were found in.
+pub fn duplicate_pair_key(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}|{b}")
+    } else {
+        format!("{b}|{a}")
+    }
+}
+
+/// The offer is made once per pair and remembered across restarts, including when it was declined.
+pub fn duplicate_prompt_asked(settings_key: &str, a: &str, b: &str) -> bool {
+    inst::open(HKCU, &sub(settings_key, "SameNameAsked"), false)
+        .and_then(|k| k.get(&duplicate_pair_key(a, b)))
+        .as_deref()
+        == Some("1")
+}
+
+pub fn mark_duplicate_prompt_asked(settings_key: &str, a: &str, b: &str) -> bool {
+    inst::create(HKCU, &sub(settings_key, "SameNameAsked")).is_some_and(|k| k.set_string(&duplicate_pair_key(a, b), "1"))
 }
 
 /// Moves the settings of `from` under `to` (values already on `to` win), preserving their types.
@@ -542,6 +621,17 @@ pub fn mark_seen(settings_key: &str, keys: &[String], now: u64) -> bool {
     inst::create(HKCU, &sub(settings_key, "Seen")).is_some_and(|k| keys.iter().all(|key| k.set_dword(key, now as u32)))
 }
 
+/// The keys to forget, going by `seen` (when each was last read). A joined connection is read under
+/// its target's key (#644), so it is never dated itself: it stays and goes with its target.
+fn expired(seen: &HashMap<String, u64>, merged: &HashMap<String, String>, now: u64) -> Vec<String> {
+    let old = |key: &str| seen.get(key).is_some_and(|t| now.saturating_sub(*t) > FORGET_SECS);
+    seen.keys()
+        .chain(merged.keys().filter(|m| !seen.contains_key(*m)))
+        .filter(|k| old(&resolve_merged(merged, k)))
+        .cloned()
+        .collect()
+}
+
 /// Forgets every device last seen more than FORGET_SECS before `now`; returns their keys. A device
 /// with settings but no date yet (saved by an older version) is dated `now`.
 pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
@@ -556,7 +646,7 @@ pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
     if !undated.is_empty() {
         mark_seen(settings_key, &undated, now);
     }
-    let gone: Vec<String> = seen.into_iter().filter(|(_, t)| now.saturating_sub(*t) > FORGET_SECS).map(|(k, _)| k).collect();
+    let gone = expired(&seen, &merged_targets(settings_key), now);
     if gone.is_empty() {
         return gone;
     }
@@ -623,6 +713,7 @@ const ITEM_HOVER_OFF: usize = 34;
 const ITEM_CARD_ON_CLICK: usize = 40;
 const ITEM_CARD_DISMISS_AWAY: usize = 44;
 const ITEM_CARD_DISMISS_CLICK: usize = 45;
+const ITEM_SAME_NAME_PROMPT: usize = 46;
 const ITEM_UNMERGE: usize = 41;
 const ITEM_CUSTOM_ICON: usize = 42;
 const ITEM_RESET_ICON: usize = 43;
@@ -634,7 +725,7 @@ const ITEM_GLOW: usize = 39;
 const _: () = assert!(ITEM_COLOR_PRESET + PRESETS.len() <= ITEM_HOVER_CARD && ITEM_BATTERY_ONLY < STRIDE);
 const _: () = assert!(ITEM_THRESHOLD + THRESHOLDS.len() <= ITEM_MOVE_BACK && ITEM_RESET_HISTORY < STRIDE);
 const _: () = assert!(ITEM_RESET_ICON < STRIDE);
-const _: () = assert!(ITEM_CARD_DISMISS_CLICK < STRIDE);
+const _: () = assert!(ITEM_CARD_DISMISS_CLICK < STRIDE && ITEM_SAME_NAME_PROMPT < STRIDE);
 
 /// What a device menu item asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -661,6 +752,8 @@ pub enum DeviceAction {
     ToggleGlow,
     /// Stop treating this connection as part of another device (#644).
     Unmerge,
+    /// Turn the one-time offer to join same-named connections on / off (global).
+    ToggleSameNamePrompt,
     /// Choose an ICO / PNG file as this device's icon (#476).
     CustomIcon,
     /// Go back to the built-in icon (#476).
@@ -771,25 +864,33 @@ pub fn append_device_menus(
             let check = if shown { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_SHOW), &hs(&tr("Show on the taskbar")));
             icons.set(sub, id(ITEM_SHOW) as u32, false, glyph::VIEW);
+            // Global switch for the one-time offer. It lives here so it is right where the user
+            // can also join the two connections by hand.
+            let check = if same_name_prompt(settings_key) { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | check,
+                id(ITEM_SAME_NAME_PROMPT),
+                &hs(&tr("Ask to join devices with the same name")),
+            );
+            icons.set(sub, id(ITEM_SAME_NAME_PROMPT) as u32, false, glyph::SYNC);
             // Two connections of one physical device read as one (#644).
             let merged = merged_targets(settings_key);
-            if devices.len() > 1 {
+            // A device already joined can only be separated, not joined again (nor joined into).
+            let targets: Vec<usize> = (0..devices.len()).filter(|&j| j != i && !is_merged(&merged, &devices[j].key)).collect();
+            if !targets.is_empty() && !is_merged(&merged, &d.key) {
                 if let Ok(join) = CreatePopupMenu() {
-                    for (j, other) in devices.iter().enumerate() {
-                        if j == i {
-                            continue;
-                        }
+                    for j in targets {
+                        let other = &devices[j];
                         let label = format!("{} ({})", other.name, other.via);
-                        let on = merged.get(&d.key).is_some_and(|t| t == &other.key);
-                        let check = if on { MF_CHECKED } else { MF_UNCHECKED };
-                        let _ = AppendMenuW(join, MF_STRING | check, MERGE_ID_BASE + i * MERGE_STRIDE + j, &hs(&label));
+                        let _ = AppendMenuW(join, MF_STRING, MERGE_ID_BASE + i * MERGE_STRIDE + j, &hs(&label));
                     }
                     let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(sub));
                     let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, join.0 as usize, &hs(&tr("Join with another connection")));
                     icons.set(sub, n as u32, true, glyph::SYNC);
                 }
             }
-            if is_merged(&merged, &d.key) {
+            if is_merged(&merged, &d.key) && !was_separated(settings_key, &d.key) {
                 let _ = AppendMenuW(sub, MF_STRING, id(ITEM_UNMERGE), &hs(&tr("Separate the connections again")));
                 icons.set(sub, id(ITEM_UNMERGE) as u32, false, glyph::RESET);
             }
@@ -817,6 +918,7 @@ pub fn append_device_menus(
             // Separate from "On hover": the card can stay on the mouse *and* open on a click.
             let card_check = if card_on_click(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(sub, MF_STRING | card_check, id(ITEM_CARD_ON_CLICK), &hs(&tr("Card on click")));
+            icons.set(sub, id(ITEM_CARD_ON_CLICK) as u32, false, glyph::VIEW);
             // Two ways for that clicked card to go away. "On another click" is the default.
             if let Ok(close) = CreatePopupMenu() {
                 let checked = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -871,10 +973,11 @@ pub fn append_device_menus(
 }
 
 /// Decodes a "Join with another connection" command into (device index, target device index).
+/// Target 0 is valid — rejecting it made joining the first device from any other menu a no-op.
 pub fn decode_merge_id(id: usize) -> Option<(usize, usize)> {
     let rel = id.checked_sub(MERGE_ID_BASE)?;
     let (dev, target) = (rel / MERGE_STRIDE, rel % MERGE_STRIDE);
-    (target > 0 && dev < 64 && target < 64).then_some((dev, target))
+    (rel > 0 && dev < 64 && target < 64).then_some((dev, target))
 }
 
 /// Decodes a menu id from `append_device_menus` into (device index, action).
@@ -909,6 +1012,7 @@ pub fn decode_menu_id(id: usize) -> Option<(usize, DeviceAction)> {
         ITEM_RISE_CHARGING => DeviceAction::ToggleRiseCharging,
         ITEM_GLOW => DeviceAction::ToggleGlow,
         ITEM_UNMERGE => DeviceAction::Unmerge,
+        ITEM_SAME_NAME_PROMPT => DeviceAction::ToggleSameNamePrompt,
         ITEM_CUSTOM_ICON => DeviceAction::CustomIcon,
         ITEM_RESET_ICON => DeviceAction::ResetIcon,
         ITEM_MOVE_BACK => DeviceAction::Move(false),
@@ -951,6 +1055,37 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_pair_keys_are_order_independent() {
+        assert_eq!(duplicate_pair_key("b", "a"), "a|b");
+        assert_eq!(duplicate_pair_key("a", "b"), "a|b");
+        assert_ne!(duplicate_pair_key("a", "b"), duplicate_pair_key("a", "c"));
+    }
+
+    #[test]
+    fn a_joined_connection_expires_only_with_its_target() {
+        let now = 10 * FORGET_SECS;
+        let old = now - FORGET_SECS - 1;
+        let merged = HashMap::from([("member".to_string(), "target".to_string())]);
+        // The member is never dated again after the join: the target in use keeps it.
+        let seen = HashMap::from([("member".to_string(), old), ("target".to_string(), now), ("other".to_string(), old)]);
+        assert_eq!(expired(&seen, &merged, now), ["other"]);
+        // The target goes: the member too, dated or not.
+        for seen in [HashMap::from([("target".to_string(), old)]), HashMap::from([("target".to_string(), old), ("member".to_string(), now)])] {
+            let mut gone = expired(&seen, &merged, now);
+            gone.sort();
+            assert_eq!(gone, ["member", "target"]);
+        }
+    }
+
+    #[test]
+    fn only_the_old_ajazz_join_is_obsolete() {
+        assert!(obsolete_merge("ajazz139:a8a4:2255", "ajazz139:a8a5:2255"));
+        assert!(!obsolete_merge("ajazz139:a8a5:2255", "ajazz139:a8a4:2255"));
+        assert!(!obsolete_merge("ajazz139:a8a4:2255", "ajazz139:a8a4:2255"));
+        assert!(!obsolete_merge("other:1", "other:2"));
+    }
+
+    #[test]
     fn menu_ids_round_trip() {
         for dev in 0..5 {
             for (j, t) in THRESHOLDS.iter().enumerate() {
@@ -969,6 +1104,7 @@ mod tests {
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_RED_ICON), Some((0, DeviceAction::ToggleRedIcon)));
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_THRESHOLD + THRESHOLDS.len()), None);
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_UNMERGE), Some((0, DeviceAction::Unmerge)));
+        assert_eq!(decode_menu_id(MENU_BASE + ITEM_SAME_NAME_PROMPT), Some((0, DeviceAction::ToggleSameNamePrompt)));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_CUSTOM_ICON), Some((1, DeviceAction::CustomIcon)));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_RESET_ICON), Some((1, DeviceAction::ResetIcon)));
     }
@@ -976,6 +1112,7 @@ mod tests {
     #[test]
     fn joined_connection_ids_and_keys() {
         assert_eq!(decode_merge_id(MERGE_ID_BASE + 1 * MERGE_STRIDE + 2), Some((1, 2)));
+        assert_eq!(decode_merge_id(MERGE_ID_BASE + 1 * MERGE_STRIDE), Some((1, 0))); // the first device is a valid target
         assert_eq!(decode_merge_id(MERGE_ID_BASE + 63 * MERGE_STRIDE + 63), Some((63, 63)));
         assert_eq!(decode_merge_id(MERGE_ID_BASE), None); // no target
         assert_eq!(decode_merge_id(MERGE_ID_BASE + 64 * MERGE_STRIDE + 1), None);
