@@ -3,6 +3,15 @@
 @name = 简体中文
 @decimal = .
 
+# Island fork: top bar placement
+Top bar - left = Top bar - left
+Top bar - right = Top bar - right
+Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
+Increase edge margin ({px} px) = Increase edge margin ({px} px)
+Hide top bar in fullscreen = Hide top bar in fullscreen
+Display location = Display location
+Taskbar = Taskbar
+
 1 hour = 1 小时
 1 minute = 1 分钟
 10 minutes = 10 分钟
@@ -134,8 +143,9 @@ Sep = 9月
 Show as notification-area icons (Windows arranges them) = 显示为通知区域图标（由 Windows 排列）
 Show connection icons = 显示连接图标
 Separate the connections again = 再次分离连接
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = 要将“{a}”和“{b}”合并为一个设备吗？\n\n电池历史记录和设置将合并到“{b}”下。两个连接随后会显示为一个设备。可以从设备菜单再次分离；合并后的历史记录会保留。
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = 要将“{a}”和“{b}”合并为一个设备吗？\n\n电池历史记录和设置将合并到“{b}”下。两个连接随后会显示为一个设备。可以从设备菜单再次分离，但分离会删除它们的电池历史记录。
 Join with another connection = 与其他连接合并
+Ask to join devices with the same name = 询问是否合并同名设备
 Show on the taskbar = 在任务栏上显示
 Show widget on = 小组件显示在
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = 显示在任务栏和 BatteryHub 中。设备本身保留其名称（“{name}”）。
@@ -286,11 +296,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = “与其他小组件保持一致”已关闭。\n\n现在每个任务栏的小组件各自独立：右键单击某个显示器上的小组件即可更改它在那里的位置和高度，并把它的设备拖成自己的顺序。在一个任务栏上的设置不再改变其他任务栏。每个小组件从它现在的位置开始。
 Not enough room on the taskbar of {monitor} = {monitor} 的任务栏空间不足
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = 在该任务栏有空间之前，小组件将隐藏。你也可以移动它：右键单击它 → 小组件位置。
-
-Top bar - left = Top bar - left
-Top bar - right = Top bar - right
-Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
-Increase edge margin ({px} px) = Increase edge margin ({px} px)
-Hide top bar in fullscreen = Hide top bar in fullscreen
-Display location = Display location
-Taskbar = Taskbar
+Speaker = 扬声器

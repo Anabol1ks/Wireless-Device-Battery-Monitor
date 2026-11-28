@@ -3,6 +3,15 @@
 @name = Português (Brasil)
 @decimal = ,
 
+# Island fork: top bar placement
+Top bar - left = Top bar - left
+Top bar - right = Top bar - right
+Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
+Increase edge margin ({px} px) = Increase edge margin ({px} px)
+Hide top bar in fullscreen = Hide top bar in fullscreen
+Display location = Display location
+Taskbar = Taskbar
+
 1 hour = 1 hora
 1 minute = 1 minuto
 10 minutes = 10 minutos
@@ -134,8 +143,9 @@ Sep = set
 Show as notification-area icons (Windows arranges them) = Mostrar como ícones da área de notificação (o Windows organiza)
 Show connection icons = Mostrar ícones de conexão
 Separate the connections again = Separar as conexões novamente
-Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu; the combined history stays together. = Unir "{a}" e "{b}" como um só dispositivo?\n\nO histórico da bateria e as configurações serão combinados em "{b}". As duas conexões passarão a mostrar um dispositivo. Você pode separá-los novamente pelo menu do dispositivo; o histórico combinado é mantido.
+Join "{a}" and "{b}" as one device?\n\nTheir battery history and settings are combined under "{b}". Both connections then show one device. They can be separated again from the device menu, but separating deletes their battery history. = Unir "{a}" e "{b}" como um só dispositivo?\n\nO histórico da bateria e as configurações serão combinados em "{b}". As duas conexões passarão a mostrar um dispositivo. Você pode separá-los novamente pelo menu do dispositivo, mas a separação apaga o histórico de bateria deles.
 Join with another connection = Unir com outra conexão
+Ask to join devices with the same name = Perguntar para unir dispositivos com o mesmo nome
 Show on the taskbar = Mostrar na barra de tarefas
 Show widget on = Mostrar o widget em
 Shown on the taskbar and in BatteryHub. The device itself keeps its name ("{name}"). = Exibido na barra de tarefas e no BatteryHub. O dispositivo mantém o próprio nome ("{name}").
@@ -286,11 +296,4 @@ Mirror other widgets is on.\n\nThe widgets on all your taskbars now look and beh
 Mirror other widgets is off.\n\nEach taskbar's widget is now on its own: right-click the widget on a monitor to change its position and height there, and drag its devices into an order of its own. What you set on one taskbar no longer changes the others. Each widget starts where it is now. = Espelhar os outros widgets está desativado.\n\nO widget de cada barra de tarefas agora é independente: clique com o botão direito no widget de um monitor para mudar ali sua posição e altura, e arraste seus dispositivos para uma ordem própria. O que você ajustar em uma barra não muda mais as outras. Cada widget começa onde está agora.
 Not enough room on the taskbar of {monitor} = Espaço insuficiente na barra de tarefas de {monitor}
 The widget is hidden on that taskbar until there is room again. You can also move it: right-click it → Widget position. = O widget fica oculto nessa barra até haver espaço novamente. Você também pode movê-lo: clique com o botão direito nele → Posição do widget.
-
-Top bar - left = Top bar - left
-Top bar - right = Top bar - right
-Decrease edge margin ({px} px) = Decrease edge margin ({px} px)
-Increase edge margin ({px} px) = Increase edge margin ({px} px)
-Hide top bar in fullscreen = Hide top bar in fullscreen
-Display location = Display location
-Taskbar = Taskbar
+Speaker = Alto-falante
