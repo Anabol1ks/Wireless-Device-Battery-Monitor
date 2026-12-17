@@ -5103,11 +5103,16 @@ impl App {
                     d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
                     d.uCallbackMessage = WM_TRAY;
                     d.hIcon = icon;
-                    ui::fill_wide(&mut d.szTip, &tr("BatteryHub: no devices found"));
-                    if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() {
-                        let _ = Shell_NotifyIconW(NIM_ADD, &d);
+                    if self.topbar != 0 && !IsWindowVisible(self.strip).as_bool() {
+                        ui::fill_wide(&mut d.szTip, "BatteryHub");
+                    } else {
+                        ui::fill_wide(&mut d.szTip, &tr("BatteryHub: no devices found"));
                     }
-                    self.app_icon = Some(icon);
+                    if Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() || Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
+                        self.app_icon = Some(icon);
+                    } else {
+                        let _ = DestroyIcon(icon);
+                    }
                 }
                 (false, Some(icon)) => {
                     let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data(APP_UID));
@@ -11685,6 +11690,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         a.last_place = Default::default();
                         a.painted_for = Default::default();
                         a.tray.clear();
+                        if let Some(icon) = a.app_icon.take() {
+                            let _ = DestroyIcon(icon);
+                        }
                         a.tray_space = Default::default();
                         a.tick();
                         if a.fallback {
