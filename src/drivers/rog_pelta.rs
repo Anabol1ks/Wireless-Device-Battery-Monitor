@@ -21,6 +21,55 @@ const VID: u16 = 0x0B05;
 const DONGLE: u16 = 0x1B84;
 const CABLE: u16 = 0x1B82;
 const KEY: &str = "rog:pelta";
+/// (pid, key, name, cable). The Delta II (#252) answers the same reads, as the original C++
+/// BatteryHub does it (GPL-3.0, src/drivers/rog.cpp); not tried on hardware here. 1E6B is the
+/// dongle of its Phantom Blade Zero edition, with the same collections (owner's report on #252).
+const MODELS: [(u16, &str, &str, bool); 4] = [
+    (DONGLE, KEY, "ROG Pelta", false),
+    (CABLE, KEY, "ROG Pelta", true),
+    (0x1AFA, "rog:delta2", "ROG Delta II", false),
+    (0x1E6B, "rog:delta2", "ROG Delta II", false),
+];
+/// ROG Cetra Open Wireless earbuds on their SpeedNova dongle: the levels are behind CC 12 12
+/// (left, right, case), verified on hardware against Armoury Crate for the original C++ BatteryHub.
+const CETRA: u16 = 0x1CAC;
+const CMD_CETRA: u8 = 0x12;
+
+/// `(left, right, case)` of the Cetra's answer data; 0 or above 100 = not reported.
+pub fn cetra_levels(data: &[u8]) -> (Option<i32>, Option<i32>, Option<i32>) {
+    let at = |i: usize| data.get(i).filter(|&&v| (1..=100).contains(&v)).map(|&v| i32::from(v));
+    (at(0), at(1), at(2))
+}
+
+fn poll_cetra(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, CETRA) {
+        return;
+    }
+    let colls = ctx.find(VID, CETRA, |c| c.iface == 3 && c.page() == 0xFF00 && c.usage() == 0x0001 && c.in_len() >= 8 && c.out_len() >= 8);
+    let Some(answer) = colls.iter().find_map(|c| ask(&HidDev::open(c)?, CMD_CETRA)) else { return };
+    let base = DeviceStatus {
+        key: "rog:cetra".into(),
+        name: "ROG Cetra Open Wireless".into(),
+        kind: DeviceKind::Headset,
+        via: "2.4 GHz dongle".into(),
+        hw: Some((VID, CETRA)),
+        grace_sec: 1800,
+        ..Default::default()
+    };
+    let (left, right, case) = match &answer {
+        Answer::Data(d) => cetra_levels(d),
+        Answer::Asleep => (None, None, None),
+    };
+    let s = match [left, right].into_iter().flatten().min() {
+        Some(percent) => {
+            let part = |label: &str, v: Option<i32>| v.map(|v| format!("{label} {v}%"));
+            let detail = [part("L", left), part("R", right), part("case", case)].into_iter().flatten().collect::<Vec<_>>().join(", ");
+            DeviceStatus { percent, detail, ..base }
+        }
+        None => DeviceStatus { asleep: true, ..base },
+    };
+    ctx.add(s, VID, CETRA);
+}
 const REPORT: u8 = 0xCC;
 const CMD_STATUS: u8 = 0x07;
 const CMD_CHARGING: u8 = 0x08;
@@ -93,7 +142,8 @@ fn read(c: &HidColl) -> Option<Reading> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for pid in [DONGLE, CABLE] {
+    poll_cetra(ctx);
+    for (pid, key, name, cable) in MODELS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
@@ -101,10 +151,9 @@ pub fn poll(ctx: &mut PollContext) {
         if colls.is_empty() {
             continue;
         }
-        let cable = pid == CABLE;
         let base = DeviceStatus {
-            key: KEY.into(),
-            name: "ROG Pelta".into(),
+            key: key.into(),
+            name: name.into(),
             kind: DeviceKind::Headset,
             via: if cable { "USB cable" } else { "2.4 GHz dongle" }.into(),
             hw: Some((VID, pid)),
@@ -117,9 +166,10 @@ pub fn poll(ctx: &mut PollContext) {
             None => DeviceStatus { connected: false, ..base },
         };
         // Dongle and cable both present (charging on the cable): one entry, the cable's reading wins.
-        if let Some(o) = ctx.out.iter_mut().find(|o| o.key == KEY) {
+        if let Some(o) = ctx.out.iter_mut().find(|o| o.key == key) {
             if s.connected && s.percent >= 0 {
                 *o = DeviceStatus { hw: o.hw, ..s };
+                o.stamp_measurement();
             }
             ctx.claim(VID, pid);
         } else {
@@ -136,6 +186,12 @@ mod tests {
         let mut f = vec![0u8; 64];
         f[..head.len()].copy_from_slice(head);
         f
+    }
+
+    #[test]
+    fn cetra() {
+        assert_eq!(cetra_levels(&[99, 0, 86]), (Some(99), None, Some(86)));
+        assert_eq!(cetra_levels(&[101]), (None, None, None));
     }
 
     #[test]

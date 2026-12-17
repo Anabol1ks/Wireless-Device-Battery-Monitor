@@ -12,8 +12,8 @@
 //!   A7 31   ->  A7 31 LL CC        LL = level 0..100, CC non-zero while charging
 //!
 //! Replies are matched on the echoed request; unsolicited notifications are skipped. A7 31 is only
-//! sent when a Nape Pro is linked in a receiver slot. Other devices on the Link-KM (Keychron keyboards
-//! and mice) are not read this way.
+//! sent when a Nape Pro is linked in a receiver slot. Other devices on the Link-KM are not read this
+//! way (keychron.rs asks it for a mouse afterwards).
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;

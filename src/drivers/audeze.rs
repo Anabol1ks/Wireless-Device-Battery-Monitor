@@ -20,7 +20,11 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, hex4, sleep_ms};
 
 const VID: u16 = 0x3329;
-const MODELS: [(u16, &str); 4] = [
+/// The cables (4B1A, 4B1E; same collections, as the original C++ BatteryHub and HaloBattery read
+/// them) come first and share the dongle's entry.
+const MODELS: [(u16, &str); 6] = [
+    (0x4B1A, "Audeze Maxwell"),
+    (0x4B1E, "Audeze Maxwell (Xbox)"),
     (0x4B19, "Audeze Maxwell"),
     (0x4B18, "Audeze Maxwell (Xbox)"),
     (0x4B29, "Audeze Maxwell 2"),
@@ -96,11 +100,22 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let colls = ctx.find(VID, pid, |c| c.page() == 0xFF13 && c.usage() == 0x0001 && c.in_len() >= 16 && c.out_len() >= 16);
         let Some(c) = colls.first() else { continue };
+        let (cable, group) = match pid {
+            0x4B1A => (true, 0x4B19),
+            0x4B1E => (true, 0x4B18),
+            other => (false, other),
+        };
+        let key = format!("audeze:{}", hex4(group));
+        if ctx.out.iter().any(|o| o.key == key) {
+            ctx.claim(VID, pid);
+            continue;
+        }
         let base = DeviceStatus {
-            key: format!("audeze:{}", hex4(pid)),
+            key,
             name: name.into(),
             kind: DeviceKind::Headset,
-            via: "2.4 GHz dongle".into(),
+            via: if cable { "USB cable" } else { "2.4 GHz dongle" }.into(),
+            charging: cable,
             hw: Some((VID, pid)),
             grace_sec: 60,
             ..Default::default()
@@ -109,6 +124,8 @@ pub fn poll(ctx: &mut PollContext) {
         let linked = !hid::product_string(c).to_lowercase().contains("dongle");
         let s = match linked.then(|| colls.iter().find_map(read)).flatten() {
             Some(level) => DeviceStatus { percent: level, ..base },
+            // A silent cable leaves the dongle to answer.
+            None if cable => continue,
             None => DeviceStatus { connected: false, ..base },
         };
         ctx.add(s, VID, pid);

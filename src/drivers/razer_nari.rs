@@ -23,7 +23,17 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::sleep_ms;
 
 const VID: u16 = 0x1532;
-const PID: u16 = 0x051C;
+/// (pid, key, name). The Barracuda X (2021) answers the same feature report, as the original C++
+/// BatteryHub reads it (GPL-3.0, src/drivers/razer_headset.cpp); not tried on hardware here.
+const MODELS: [(u16, &str, &str); 4] = [
+    (0x051C, "razer:nari:051c", "Razer Nari"),
+    (0x0536, "barracuda:0536", "Razer Barracuda X (2021)"),
+    (0x0528, "blackshark:0528", "Razer BlackShark V2 Pro"),
+    (ESSENTIAL, "razer:nari:051e", "Razer Nari Essential"),
+];
+/// Tried with the same request by TaskbarVitals (GPL-3.0, github.com/symNistaken/TaskbarVitals,
+/// src/drivers/razer_headset.cpp); confirmed on no headset, so it is listed only once it answers.
+const ESSENTIAL: u16 = 0x051E;
 const REPORT: u8 = 0xFF;
 const LEN: usize = 64;
 const REQUEST: [u8; 9] = [0xFF, 0x0A, 0x00, 0xFD, 0x04, 0x12, 0xF1, 0x02, 0x05];
@@ -79,27 +89,34 @@ fn query(c: &HidColl) -> Option<Answer> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
+    for (pid, key, name) in MODELS {
+        poll_model(ctx, pid, key, name);
+    }
+}
+
+fn poll_model(ctx: &mut PollContext, pid: u16, key: &str, name: &str) {
+    if ctx.is_claimed(VID, pid) {
         return;
     }
-    let colls = ctx.find(VID, PID, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.feat_len() as usize >= LEN);
+    let colls = ctx.find(VID, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.feat_len() as usize >= LEN);
     if colls.is_empty() {
         return;
     }
     let base = DeviceStatus {
-        key: "razer:nari:051c".into(),
-        name: "Razer Nari".into(),
+        key: key.into(),
+        name: name.into(),
         kind: DeviceKind::Headset,
         via: "2.4 GHz dongle".into(),
-        hw: Some((VID, PID)),
+        hw: Some((VID, pid)),
         grace_sec: 120,
         ..Default::default()
     };
     let s = match colls.iter().find_map(query) {
         Some(Answer::Battery { level, charging, full, mv }) => DeviceStatus { percent: level.unwrap_or(-1), charging, full, millivolts: mv, ..base },
+        _ if pid == ESSENTIAL => return,
         _ => DeviceStatus { connected: false, ..base },
     };
-    ctx.add(s, VID, PID);
+    ctx.add(s, VID, pid);
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ pub const fn n_(english: &'static str) -> &'static str {
 /// The built-in languages (code, file).
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("en", include_str!("../lang/en.txt")),
+    ("bn", include_str!("../lang/bn.txt")),
     ("cs", include_str!("../lang/cs.txt")),
     ("de", include_str!("../lang/de.txt")),
     ("es", include_str!("../lang/es.txt")),
@@ -46,6 +47,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("nl", include_str!("../lang/nl.txt")),
     ("pl", include_str!("../lang/pl.txt")),
     ("pt-BR", include_str!("../lang/pt-BR.txt")),
+    ("ro", include_str!("../lang/ro.txt")),
     ("ru", include_str!("../lang/ru.txt")),
     ("sv", include_str!("../lang/sv.txt")),
     ("th", include_str!("../lang/th.txt")),
@@ -320,7 +322,8 @@ mod tests {
     fn source_keys() -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut files = vec![PathBuf::from("src/bin/taskbar.rs")];
-        for e in std::fs::read_dir("src").unwrap().flatten() {
+        let dirs = ["src", "installer/src", "installer/src/bin"];
+        for e in dirs.iter().flat_map(|d| std::fs::read_dir(d).unwrap().flatten()) {
             if e.path().extension().is_some_and(|x| x == "rs") && !e.path().ends_with("i18n.rs") {
                 files.push(e.path());
             }
@@ -372,7 +375,7 @@ mod tests {
     /// through `device::CONNECTIONS`.
     fn driver_connection_texts() -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        for e in std::fs::read_dir("src/drivers").unwrap().flatten() {
+        for e in std::fs::read_dir("src/drivers").unwrap().flatten().filter(|e| e.path().is_file()) {
             let src = std::fs::read_to_string(e.path()).unwrap();
             for pat in ["via:", ".via ="] {
                 for (i, _) in src.match_indices(pat) {
@@ -461,6 +464,8 @@ mod tests {
         assert_eq!(pick("zh-Hant-HK", &codes), "zh-TW");
         assert_eq!(pick("zh-SG", &codes), "zh-CN");
         assert_eq!(pick("de-AT", &codes), "de");
+        assert_eq!(pick("bn-BD", &codes), "bn");
+        assert_eq!(pick("ro-RO", &codes), "ro");
         assert_eq!(pick("fi-FI", &codes), "en");
     }
 
@@ -471,7 +476,7 @@ mod tests {
         assert_eq!(with_separator("12", ','), "12");
         assert_eq!(with_separator("3.9", '.'), "3.9");
         // Comma where it is the norm, the default dot elsewhere; every file says which.
-        const COMMA: [&str; 15] = ["cs", "de", "es", "fr", "hu", "id", "it", "nl", "pl", "pt-BR", "ru", "sv", "tr", "uk", "vi"];
+        const COMMA: [&str; 16] = ["cs", "de", "es", "fr", "hu", "id", "it", "nl", "pl", "pt-BR", "ro", "ru", "sv", "tr", "uk", "vi"];
         for (code, src) in BUILT_IN {
             let want = if COMMA.contains(code) { "," } else { "." };
             assert_eq!(parse(src).decimal, want, "@decimal of lang/{code}.txt");

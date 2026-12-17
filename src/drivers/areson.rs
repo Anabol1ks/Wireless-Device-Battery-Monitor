@@ -23,7 +23,12 @@ use crate::util::{hex4, sleep_ms};
 const VID: u16 = 0x25A7;
 /// FA4A uses the same two collections as FA07/FA08 (#720); its level has not been confirmed on
 /// hardware, so a device that does not answer simply stays out of the list.
-const PIDS: [u16; 3] = [0xFA07, 0xFA08, 0xFA4A];
+/// FA59 (Ardor Gaming Prime) and FA3F (Ironcat One Pro) report the same two collections; not confirmed
+/// on hardware either.
+const PIDS: [u16; 6] = [0xFA07, 0xFA08, 0xFA4A, 0xFA59, 0xFA3F, XTRFY];
+/// Xtrfy M4 RGB Wireless: the same request, but its reply may carry a plain percentage (the original
+/// C++ BatteryHub, src/drivers/areson.cpp).
+const XTRFY: u16 = 0xFA99;
 const LEN: usize = 17;
 const WAIT_MS: u32 = 1800;
 
@@ -47,6 +52,19 @@ pub fn decode(r: &[u8]) -> Option<(i32, bool)> {
     Some((r[6] as i32 * 10, r[7] != 0))
 }
 
+/// The FA99's other reply layout: the command 04 at byte 0 or 1, then level and charging.
+pub fn decode_xtrfy(r: &[u8]) -> Option<(i32, bool)> {
+    let at = |level: usize, charge: usize| {
+        let (l, c) = (*r.get(level)?, *r.get(charge)?);
+        ((1..=100).contains(&l) && c <= 1).then(|| (i32::from(l), c != 0))
+    };
+    match (r.first(), r.get(1)) {
+        (Some(0x04), _) => at(5, 6).or_else(|| at(4, 5)),
+        (_, Some(0x04)) => at(6, 7),
+        _ => None,
+    }
+}
+
 fn query(cmd: &HidColl, input: &HidColl) -> Option<(i32, bool)> {
     let c = HidDev::open_feature_only(cmd).or_else(|| HidDev::open(cmd))?;
     let rx = HidDev::open(input)?;
@@ -58,7 +76,8 @@ fn query(cmd: &HidColl, input: &HidColl) -> Option<(i32, bool)> {
         if !c.set_feature(&request()) {
             return None;
         }
-        if let Some(v) = rx.read(WAIT_MS).and_then(|r| decode(&r)) {
+        let xtrfy = cmd.pid == XTRFY;
+        if let Some(v) = rx.read(WAIT_MS).and_then(|r| decode(&r).or_else(|| if xtrfy { decode_xtrfy(&r) } else { None })) {
             return Some(v);
         }
     }
@@ -76,7 +95,7 @@ pub fn poll(ctx: &mut PollContext) {
         let kind = hid::kind_from_collections(&ctx.colls, VID, pid);
         let base = DeviceStatus {
             key: format!("areson:{}:{}", hex4(VID), hex4(pid)),
-            name: "Redragon wireless device".into(),
+            name: if pid == XTRFY { "Xtrfy M4 RGB Wireless" } else { "Redragon wireless device" }.into(),
             kind: if kind == DeviceKind::Other { DeviceKind::Mouse } else { kind },
             via: "2.4 GHz receiver".into(),
             hw: Some((VID, pid)),
@@ -94,6 +113,13 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xtrfy_layouts() {
+        assert_eq!(decode_xtrfy(&[0x04, 0, 0, 0, 0, 77, 1]), Some((77, true)));
+        assert_eq!(decode_xtrfy(&[0x09, 0x04, 0, 0, 0, 2, 55, 0]), Some((55, false)));
+        assert_eq!(decode_xtrfy(&request()), None);
+    }
 
     #[test]
     fn captured_request() {

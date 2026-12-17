@@ -22,6 +22,14 @@ const VID: u16 = 0x260D;
 const RECEIVER: u16 = 0x0042;
 const CABLE: u16 = 0x0046;
 const KEY: &str = "dareu:ek75pro";
+/// (pid, key, name, kind, cable). The A980 Pro's receiver 1131 and cable 1148 speak the same
+/// protocol, as the original C++ BatteryHub reads them (GPL-3.0, src/drivers/dareu.cpp).
+const MODELS: [(u16, &str, &str, DeviceKind, bool); 4] = [
+    (CABLE, KEY, "DAREU EK75 Pro", DeviceKind::Keyboard, true),
+    (RECEIVER, KEY, "DAREU EK75 Pro", DeviceKind::Keyboard, false),
+    (0x1148, "dareu:a980pro", "DAREU A980 Pro", DeviceKind::Mouse, true),
+    (0x1131, "dareu:a980pro", "DAREU A980 Pro", DeviceKind::Mouse, false),
+];
 const REPORT: u8 = 0x0A;
 const LEN: usize = 65;
 /// Length, class, command.
@@ -70,21 +78,21 @@ fn read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for pid in [CABLE, RECEIVER] {
+    for (pid, key, name, kind, cable) in MODELS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
         let colls = ctx.find(VID, pid, |c| c.page() == 0x000C && c.usage() == 0x0001 && c.feat_len() as usize == LEN);
-        let Some((percent, charging)) = colls.iter().find_map(|c| read(c, pid == CABLE)) else { continue };
-        if ctx.out.iter().any(|o| o.key == KEY) {
+        let Some((percent, charging)) = colls.iter().find_map(|c| read(c, cable)) else { continue };
+        if ctx.out.iter().any(|o| o.key == key) {
             ctx.claim(VID, pid); // on the cable as well: listed once
             continue;
         }
         let s = DeviceStatus {
-            key: KEY.into(),
-            name: "DAREU EK75 Pro".into(),
-            kind: DeviceKind::Keyboard,
-            via: if pid == CABLE { "USB cable" } else { "2.4 GHz receiver" }.into(),
+            key: key.into(),
+            name: name.into(),
+            kind,
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             percent,
             charging,
             hw: Some((VID, pid)),

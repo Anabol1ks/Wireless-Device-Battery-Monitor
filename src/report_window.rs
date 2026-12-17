@@ -23,7 +23,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::report::{self, Candidate, Request, TYPES};
+use crate::i18n::{tr, trf};
+use crate::report::{self, Candidate, Request, TYPE_LABELS, TYPES};
 
 const CLASS: PCWSTR = w!("BatteryHubRequest");
 const WM_CANDIDATES: u32 = WM_APP + 20;
@@ -126,9 +127,8 @@ pub fn show() {
         let work = mi.rcWork;
         let x = work.left + (work.right - work.left - w) / 2;
         let y = work.top + (work.bottom - work.top - h) / 2;
-        if let Ok(h) =
-            CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("BatteryHub: request support for a device"), style, x, y, w, h, None, None, Some(hinst.into()), None)
-        {
+        let title = HSTRING::from(tr("BatteryHub: request support for a device"));
+        if let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, &title, style, x, y, w, h, None, None, Some(hinst.into()), None) {
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
         }
@@ -231,44 +231,35 @@ fn create_controls() {
     let none = WINDOW_EX_STYLE(0);
     let edge = WS_EX_CLIENTEDGE;
     let tab = WS_TABSTOP.0;
-    add(
-        w!("STATIC"),
-        "Is one of your devices not shown? Pick it below. Send copies what is shown here and opens the \
-         device-requests forum on BatteryHub's Discord: make a new post for the device and paste it there.",
-        0,
-        -1,
-        L,
-        12,
-        W,
-        48,
-        none,
-    );
-    add(w!("STATIC"), "Device", 0, -1, L, 66, W, 18, none);
-    let dev = add(w!("COMBOBOX"), "", CBS_DROPDOWNLIST | WS_VSCROLL.0 | tab, IDC_DEVICE, L, 84, W, 320, none);
-    send(dev, CB_ADDSTRING, 0, w!("Scanning devices...").0 as isize);
+    // The intro and the status line leave room for four lines: translations run longer than English.
+    let intro = tr("Is one of your devices not shown? Pick it below. Send copies what is shown here and opens the device-requests forum on BatteryHub's Discord: make a new post for the device and paste it there.");
+    add(w!("STATIC"), &intro, 0, -1, L, 12, W, 64, none);
+    add(w!("STATIC"), &tr("Device"), 0, -1, L, 82, W, 18, none);
+    let dev = add(w!("COMBOBOX"), "", CBS_DROPDOWNLIST | WS_VSCROLL.0 | tab, IDC_DEVICE, L, 100, W, 320, none);
+    send(dev, CB_ADDSTRING, 0, HSTRING::from(tr("Scanning devices...")).as_ptr() as isize);
     send(dev, CB_SETCURSEL, 0, 0);
     enable(IDC_DEVICE, false);
-    add(w!("STATIC"), "Device name (as it's sold)", 0, -1, L, 116, W, 18, none);
-    let model = add(w!("EDIT"), "", ES_AUTOHSCROLL | tab, IDC_MODEL, L, 134, W, 24, edge);
+    add(w!("STATIC"), &tr("Device name (as it's sold)"), 0, -1, L, 132, W, 18, none);
+    let model = add(w!("EDIT"), "", ES_AUTOHSCROLL | tab, IDC_MODEL, L, 150, W, 24, edge);
     send(model, EM_LIMITTEXT, MODEL_MAX, 0);
-    add(w!("STATIC"), "Type", 0, -1, L, 166, W, 18, none);
-    let ty = add(w!("COMBOBOX"), "", CBS_DROPDOWNLIST | tab, IDC_TYPE, L, 184, 200, 200, none);
-    for t in TYPES {
-        send(ty, CB_ADDSTRING, 0, HSTRING::from(t).as_ptr() as isize);
+    add(w!("STATIC"), &tr("Type"), 0, -1, L, 182, W, 18, none);
+    let ty = add(w!("COMBOBOX"), "", CBS_DROPDOWNLIST | tab, IDC_TYPE, L, 200, 200, 200, none);
+    for t in TYPE_LABELS {
+        send(ty, CB_ADDSTRING, 0, HSTRING::from(tr(t)).as_ptr() as isize);
     }
     send(ty, CB_SETCURSEL, TYPES.len() - 1, 0);
-    add(w!("STATIC"), "Your name (optional, shown in the request)", 0, -1, L, 216, W, 18, none);
-    let name = add(w!("EDIT"), "", ES_AUTOHSCROLL | tab, IDC_NAME, L, 234, W, 24, edge);
+    add(w!("STATIC"), &tr("Your name (optional, shown in the request)"), 0, -1, L, 232, W, 18, none);
+    let name = add(w!("EDIT"), "", ES_AUTOHSCROLL | tab, IDC_NAME, L, 250, W, 24, edge);
     send(name, EM_LIMITTEXT, NAME_MAX, 0);
-    add(w!("STATIC"), "Anything else we should know? (optional)", 0, -1, L, 266, W, 18, none);
-    let notes = add(w!("EDIT"), "", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL.0 | tab, IDC_NOTES, L, 284, W, 54, edge);
+    add(w!("STATIC"), &tr("Anything else we should know? (optional)"), 0, -1, L, 282, W, 18, none);
+    let notes = add(w!("EDIT"), "", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL.0 | tab, IDC_NOTES, L, 300, W, 54, edge);
     send(notes, EM_LIMITTEXT, NOTES_MAX, 0);
-    add(w!("STATIC"), "This is exactly what will be copied for Discord:", 0, -1, L, 346, W, 18, none);
-    add(w!("EDIT"), "", ES_MULTILINE | ES_READONLY | WS_VSCROLL.0 | tab, IDC_PREVIEW, L, 364, W, 132, edge);
-    add(w!("STATIC"), "Scanning your devices...", 0, IDC_STATUS, L, 502, W, 44, none);
-    add(w!("BUTTON"), "Copy full report", tab, IDC_COPY, L, 550, 180, 28, none);
-    add(w!("BUTTON"), "Send", BS_DEFPUSHBUTTON | tab, IDC_SEND, L + W - 186, 550, 90, 28, none);
-    add(w!("BUTTON"), "Close", tab, IDC_CLOSE, L + W - 90, 550, 90, 28, none);
+    add(w!("STATIC"), &tr("This is exactly what will be copied for Discord:"), 0, -1, L, 362, W, 18, none);
+    add(w!("EDIT"), "", ES_MULTILINE | ES_READONLY | WS_VSCROLL.0 | tab, IDC_PREVIEW, L, 380, W, 100, edge);
+    add(w!("STATIC"), &tr("Scanning your devices..."), 0, IDC_STATUS, L, 484, W, 64, none);
+    add(w!("BUTTON"), &tr("Copy full report"), tab, IDC_COPY, L, 550, 230, 28, none);
+    add(w!("BUTTON"), &tr("Send"), BS_DEFPUSHBUTTON | tab, IDC_SEND, L + W - 186, 550, 90, 28, none);
+    add(w!("BUTTON"), &tr("Close"), tab, IDC_CLOSE, L + W - 90, 550, 90, 28, none);
     enable(IDC_SEND, false);
 }
 
@@ -306,8 +297,9 @@ fn issue() -> (String, String) {
 fn update_preview() {
     let (r, _) = current();
     let (title, body) = issue();
-    let shown = if r.model.is_empty() { "(type the device name)".to_string() } else { title };
-    set_text(IDC_PREVIEW, &format!("Title: {shown}\n\n{body}").replace('\n', "\r\n"));
+    let shown = if r.model.is_empty() { tr("(type the device name)") } else { title };
+    let heading = trf("Title: {title}", &[("title", &shown)]);
+    set_text(IDC_PREVIEW, &format!("{heading}\n\n{body}").replace('\n', "\r\n"));
     enable(IDC_SEND, device_chosen() && r.model.chars().count() >= 2);
 }
 
@@ -325,14 +317,14 @@ fn fill_devices(list: Vec<Candidate>) {
     for c in &list {
         send(cb, CB_ADDSTRING, 0, HSTRING::from(c.label()).as_ptr() as isize);
     }
-    send(cb, CB_ADDSTRING, 0, w!("My device is not in this list").0 as isize);
+    send(cb, CB_ADDSTRING, 0, HSTRING::from(tr("My device is not in this list")).as_ptr() as isize);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.cands = list;
         s.scanned = true;
     });
     enable(IDC_DEVICE, true);
-    set_text(IDC_STATUS, "Pick the device that isn't shown. Devices with a vendor-specific interface or audio are listed first.");
+    set_text(IDC_STATUS, &tr("Pick the device that isn't shown. Devices with a vendor-specific interface or audio are listed first."));
     update_preview();
 }
 
@@ -422,6 +414,7 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CREATE => {
+                crate::window_results::open(h);
                 let dpi = GetDpiForWindow(h);
                 STATE.with(|s| {
                     let mut s = s.borrow_mut();
@@ -431,18 +424,13 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 create_controls();
                 apply_theme(h);
-                let hv = h.0 as usize;
-                std::thread::spawn(move || {
-                    let ptr = Box::into_raw(Box::new(report::scan()));
-                    if PostMessageW(Some(HWND(hv as *mut c_void)), WM_CANDIDATES, WPARAM(0), LPARAM(ptr as isize)).is_err() {
-                        drop(Box::from_raw(ptr));
-                    }
-                });
+                crate::window_results::spawn(h, WM_CANDIDATES, report::scan);
                 LRESULT(0)
             }
             WM_CANDIDATES => {
-                let list = Box::from_raw(lp.0 as *mut Vec<Candidate>);
-                fill_devices(*list);
+                if let Some(list) = crate::window_results::take(h, msg, wp) {
+                    fill_devices(list);
+                }
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
@@ -472,16 +460,10 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             let opened = r.0 as isize > 32;
                             set_text(
                                 IDC_STATUS,
-                                match (copied, opened) {
-                                    (true, true) => {
-                                        "Copied! Discord opens the device-requests forum: click New Post, use the device's \
-                                         name as the title, paste the request (Ctrl+V) and post it. Thank you!"
-                                    }
-                                    (true, false) => {
-                                        "Copied! Open discord.gg/ST5YWwcCxb (the device-requests forum), click New Post, use the \
-                                         device's name as the title and paste the request (Ctrl+V). Thank you!"
-                                    }
-                                    _ => "Couldn't copy the request. Please try again.",
+                                &match (copied, opened) {
+                                    (true, true) => tr("Copied! Discord opens the device-requests forum: click New Post, use the device's name as the title, paste the request (Ctrl+V) and post it. Thank you!"),
+                                    (true, false) => tr("Copied! Open discord.gg/ST5YWwcCxb (the device-requests forum), click New Post, use the device's name as the title and paste the request (Ctrl+V). Thank you!"),
+                                    _ => tr("Couldn't copy the request. Please try again."),
                                 },
                             );
                         }
@@ -493,11 +475,10 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         let done = copy_to_clipboard(h, &all);
                         set_text(
                             IDC_STATUS,
-                            if done {
-                                "The full report (with every device BatteryHub sees) is copied. Paste it on Discord if \
-                                 we ask for more details."
+                            &if done {
+                                tr("The full report (with every device BatteryHub sees) is copied. Paste it on Discord if we ask for more details.")
                             } else {
-                                "Couldn't copy to the clipboard. Please try again."
+                                tr("Couldn't copy to the clipboard. Please try again.")
                             },
                         );
                     }
@@ -520,6 +501,7 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 LRESULT(1)
             }
             WM_DESTROY => {
+                crate::window_results::close(h);
                 let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
                 for o in [HGDIOBJ(old.font.0), HGDIOBJ(old.bg.0), HGDIOBJ(old.ctl.0)] {
                     if !o.is_invalid() {

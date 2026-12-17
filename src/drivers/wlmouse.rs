@@ -25,6 +25,8 @@ fn model(pid: u16) -> Option<&'static str> {
         0xA885 => "WLmouse Beast X Mini",
         0xA868 => "WLmouse Beast X Mini Pro",
         0xA880 => "WLmouse Beast X Max",
+        0xA856 => "WLmouse Beast X V2",
+        0xA860 => "WLmouse Beast G",
         _ => return None,
     })
 }
@@ -57,6 +59,8 @@ fn query(c: &HidColl) -> Option<(i32, bool)> {
 fn receiver_of(pid: u16) -> Option<u16> {
     match pid {
         0xA886 => Some(0xA885),
+        // Beast G: WL MOUSE HUB's device list, as recorded by the original C++ BatteryHub.
+        0xA861 => Some(0xA860),
         _ => None,
     }
 }

@@ -90,6 +90,11 @@ pub(crate) struct Serial(HANDLE);
 impl Serial {
     /// Opens `port` exclusively at 9600 8N1, DTR and RTS on, no flow control, input purged.
     pub(crate) fn open(port: &str) -> Option<Self> {
+        Self::open_at(port, 9600)
+    }
+
+    /// `open` at another baud rate.
+    pub(crate) fn open_at(port: &str, baud: u32) -> Option<Self> {
         let path = HSTRING::from(format!("\\\\.\\{port}"));
         // Exclusive open: fails while ATK's app (or anything else) uses the port.
         let h = unsafe { CreateFileW(&path, GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }
@@ -98,7 +103,7 @@ impl Serial {
         let s = Serial(h);
         let mut dcb = DCB { DCBlength: size_of::<DCB>() as u32, ..Default::default() };
         unsafe { GetCommState(h, &mut dcb) }.ok()?;
-        dcb.BaudRate = 9600;
+        dcb.BaudRate = baud;
         dcb.ByteSize = 8;
         dcb.Parity = NOPARITY;
         dcb.StopBits = ONESTOPBIT;

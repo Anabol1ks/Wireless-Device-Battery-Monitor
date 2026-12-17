@@ -30,7 +30,11 @@
 //!
 //! Read-only: only these queries are sent. A dongle whose headset does not answer is shown off.
 #![allow(clippy::doc_overindented_list_items)]
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::drivers::gate;
 use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4, interpolate, sleep_ms};
 
@@ -40,14 +44,30 @@ enum Proto {
     Stinger { ps: bool },
     Alpha,
     Cloud2,
+    /// The Cloud II frames, the link asked first, and asked rarely (gate.rs).
+    Stinger2,
+    /// Report 66: 82 = connected, 8A = charging, 89 = voltage and level (the C++ original's Cloud3).
+    Cloud3,
 }
 
-const MODELS: [(u16, u16, &str, Proto); 10] = [
+const MODELS: [(u16, u16, &str, Proto); 17] = [
+    // Cloud II Core Wireless on 069F: the report 66 read (the original C++ BatteryHub, after HyperHeadset).
+    (0x03F0, 0x069F, "HyperX Cloud II Core Wireless", Proto::Cloud3),
+    // From the original C++ BatteryHub 1.1.1 (GPL-3.0, src/drivers/hyperx.cpp); not tried on hardware
+    // here: Cloud Stinger 2 Wireless (#346) and Cloud Flight for PlayStation (#565) on the Cloud II
+    // Wireless read, the Stinger Core DTS receiver, and this Cloud III Wireless dongle (#331).
+    (0x03F0, 0x0D93, "HyperX Cloud Stinger 2 Wireless", Proto::Stinger2),
+    (0x03F0, 0x0C8C, "HyperX Cloud Flight (PlayStation)", Proto::Cloud2),
+    (0x03F0, 0x0A8E, "HyperX Cloud Stinger Core Wireless DTS", Proto::Stinger { ps: true }),
+    (0x03F0, 0x0FCC, "HyperX Cloud III Wireless", Proto::Cloud3),
     (0x03F0, 0x0696, "HyperX Cloud II Wireless", Proto::Cloud2),
     (0x03F0, 0x018B, "HyperX Cloud II Wireless", Proto::Cloud2),
     (0x03F0, 0x098D, "HyperX Cloud Alpha Wireless", Proto::Alpha),
     (0x0951, 0x16C4, "HyperX Cloud Flight", Proto::Flight),
     (0x0951, 0x1723, "HyperX Cloud Flight", Proto::Flight),
+    // Two more Cloud Flight dongles the earlier C++ BatteryHub read; not tried on hardware here.
+    (0x03F0, 0x0E90, "HyperX Cloud Flight", Proto::Flight),
+    (0x0951, 0x1749, "HyperX Cloud Flight", Proto::Flight),
     (0x0951, 0x170B, "HyperX Cloud Stinger Core Wireless", Proto::Stinger { ps: false }),
     (0x0951, 0x1713, "HyperX Cloud Stinger Core Wireless", Proto::Stinger { ps: true }),
     // Cloud Core Wireless DTS: the Stinger Core exchange, hardware-verified by TaskbarVitals (GPL-3.0,
@@ -59,7 +79,7 @@ const MODELS: [(u16, u16, &str, Proto); 10] = [
     (0x03F0, 0x0B93, "HyperX Cloud Stinger Core Wireless", Proto::Stinger { ps: true }),
 ];
 
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default, Clone, Copy)]
 pub struct Reading {
     pub on: bool,
     pub percent: Option<i32>,
@@ -172,10 +192,49 @@ fn stinger(c: &HidColl, ps: bool) -> Option<Reading> {
         None => return None,
     };
     if link[11] != 0x01 {
+        // Off: the next level may be another one.
+        if let Some(m) = LAST_STINGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&c.path);
+        }
         return Some(Reading::default());
     }
     let ok = |r: &[u8]| r[0] == 0xFF && r[1] == 0x12 && r[2] == 0x05;
-    Some(exchange(&STINGER_BATTERY, &ok).and_then(|r| stinger_battery(&r)).unwrap_or(Reading { on: true, ..Default::default() }))
+    let mut battery = exchange(&STINGER_BATTERY, &ok);
+    for _ in 0..10 {
+        if ps || battery.as_deref() != Some(link.as_slice()) {
+            break;
+        }
+        sleep_ms(20);
+        battery = d.get_feature(0xFF).filter(|r| r.len() >= 13);
+    }
+    let mut found = battery.and_then(|r| stinger_fresh(&r, &link));
+    if found.is_none() && !ps {
+        // Still the old reply: ask once more.
+        found = exchange(&STINGER_BATTERY, &ok).and_then(|r| stinger_fresh(&r, &link));
+    }
+    let mut last = LAST_STINGER.lock().unwrap_or_else(|e| e.into_inner());
+    Some(stinger_kept(last.get_or_insert_with(HashMap::new), &c.path, found))
+}
+
+/// The last level each Stinger Core dongle gave while its headset stayed on.
+static LAST_STINGER: Mutex<Option<HashMap<String, Reading>>> = Mutex::new(None);
+
+/// The headset is on: its level now, else the last one read (#922: after a first good reply the
+/// dongle can keep handing back the connection reply), else unknown.
+fn stinger_kept(last: &mut HashMap<String, Reading>, dongle: &str, found: Option<Reading>) -> Reading {
+    match found {
+        Some(r) => {
+            last.insert(dongle.to_string(), r);
+            r
+        }
+        None => last.get(dongle).copied().unwrap_or(Reading { on: true, ..Default::default() }),
+    }
+}
+
+/// The battery in `r`, unless the dongle handed the connection reply `link` back: read as a battery
+/// reply its "connected" byte is part of the voltage, which showed 5 % on a full headset (#922).
+fn stinger_fresh(r: &[u8], link: &[u8]) -> Option<Reading> {
+    if r == link { None } else { stinger_battery(r) }
 }
 
 // ---- Cloud Alpha Wireless ----------------------------------------------------------------------
@@ -222,6 +281,7 @@ fn alpha(c: &HidColl) -> Option<Reading> {
 
 const CLOUD2_LEVEL: u8 = 0x02;
 const CLOUD2_CHARGING: u8 = 0x03;
+const CLOUD2_LINK: u8 = 0x01;
 
 pub fn cloud2_request(cmd: u8) -> [u8; 20] {
     let mut r = [0u8; 20];
@@ -259,14 +319,53 @@ fn cloud2(c: &HidColl) -> Option<Reading> {
     Some(Reading { on: true, percent, mv, charging, full: false })
 }
 
+/// The Stinger 2's charge state byte: 1 charging, 2 full.
+fn stinger2_reading(percent: i32, state: Option<u8>) -> Reading {
+    Reading { on: true, percent: Some(percent), mv: 0, charging: matches!(state, Some(1 | 2)), full: state == Some(2) }
+}
+
+/// Link, level, charge state, as the original C++ BatteryHub 1.1.3 asks (bytes from
+/// github.com/esdedev/nogenuity): nothing more is sent to a headset that is off. None: no answer.
+fn stinger2(c: &HidColl) -> Option<Reading> {
+    let d = HidDev::open(c)?;
+    let link = cloud2_query(&d, CLOUD2_LINK)?;
+    if link[4] != 1 {
+        return Some(Reading::default());
+    }
+    let percent = cloud2_query(&d, CLOUD2_LEVEL).map(|r| r[7]).filter(|&p| p <= 100)?;
+    Some(stinger2_reading(i32::from(percent), cloud2_query(&d, CLOUD2_CHARGING).map(|r| r[4])))
+}
+
+// ---- Cloud III (report 66) ---------------------------------------------------------------------
+
+/// The reply to command `cmd` (report id included).
+pub fn cloud3_reply(r: &[u8], cmd: u8) -> bool {
+    r.len() >= 5 && r[0] == 0x66 && r[1] == cmd
+}
+
+fn cloud3(c: &HidColl) -> Option<Reading> {
+    let d = HidDev::open(c)?;
+    let ask = |cmd: u8| d.ask(&[0x66, cmd], 800, |r| cloud3_reply(r, cmd).then(|| r.to_vec()));
+    let Some(link) = ask(0x82) else { return Some(Reading::default()) };
+    if link[2] == 0 {
+        return Some(Reading::default());
+    }
+    let charging = ask(0x8A).is_some_and(|r| r[2] == 1);
+    let level = ask(0x89).filter(|r| r[4] <= 100);
+    let percent = level.as_ref().map(|r| r[4] as i32);
+    let mv = level.map_or(0, |r| ((r[2] as i32) << 8) | r[3] as i32);
+    Some(Reading { on: true, percent, mv, charging, full: false })
+}
+
 // ---- Polling -----------------------------------------------------------------------------------
 
 fn collections(ctx: &PollContext, vid: u16, pid: u16, proto: Proto) -> Vec<HidColl> {
     match proto {
         Proto::Alpha => ctx.find(vid, pid, |c| c.page() == 0xFF43 && c.usage() == 0x0202 && c.out_len() >= 4 && c.in_len() >= 4),
         Proto::Flight => ctx.find(vid, pid, |c| c.page() == 0xFF90 && c.usage() == 0x0303 && c.out_len() == 20 && c.in_len() >= 5),
-        Proto::Cloud2 => ctx.find(vid, pid, |c| c.page() == 0xFF90 && c.usage() == 0x0303 && c.out_len() >= 8 && c.in_len() >= 8),
+        Proto::Cloud2 | Proto::Stinger2 => ctx.find(vid, pid, |c| c.page() == 0xFF90 && c.usage() == 0x0303 && c.out_len() >= 8 && c.in_len() >= 8),
         Proto::Stinger { .. } => ctx.find(vid, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.feat_len() >= 32),
+        Proto::Cloud3 => ctx.find(vid, pid, |c| (c.out_len() == 62 && c.in_len() == 62) || (pid == 0x069F && c.page() >= 0xFF00 && c.out_len() >= 62 && c.in_len() >= 62)),
     }
 }
 
@@ -276,13 +375,7 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         }
         let colls = collections(ctx, vid, pid, proto);
-        let found = colls.iter().find_map(|c| match proto {
-            Proto::Flight => flight(c),
-            Proto::Stinger { ps } => stinger(c, ps),
-            Proto::Alpha => alpha(c),
-            Proto::Cloud2 => cloud2(c),
-        });
-        let Some(r) = found else { continue };
+        let Some(first) = colls.first() else { continue };
         let base = DeviceStatus {
             key: format!("hyperx:{}", hex4(pid)),
             name: name.into(),
@@ -292,12 +385,32 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 60,
             ..Default::default()
         };
-        let s = if r.on {
-            DeviceStatus { percent: r.percent.unwrap_or(-1), millivolts: r.mv, charging: r.charging, full: r.full, ..base }
-        } else {
-            DeviceStatus { connected: false, ..base }
+        let off = DeviceStatus { connected: false, ..base.clone() };
+        let status = |r: Reading| {
+            if r.on {
+                DeviceStatus { percent: r.percent.unwrap_or(-1), millivolts: r.mv, charging: r.charging, full: r.full, ..base }
+            } else {
+                DeviceStatus { connected: false, ..base }
+            }
         };
-        ctx.add(s, vid, pid);
+        if proto == Proto::Stinger2 {
+            ctx.claim(vid, pid);
+            if let Some(s) = gate::gated(&first.path, off, || stinger2(first).map(status)) {
+                ctx.add(s, vid, pid);
+            }
+            continue;
+        }
+        let found = colls.iter().find_map(|c| match proto {
+            Proto::Flight => flight(c),
+            Proto::Stinger { ps } => stinger(c, ps),
+            Proto::Alpha => alpha(c),
+            Proto::Cloud2 => cloud2(c),
+            Proto::Cloud3 => cloud3(c),
+            Proto::Stinger2 => None, // handled above
+        });
+        if let Some(r) = found {
+            ctx.add(status(r), vid, pid);
+        }
     }
 }
 
@@ -305,10 +418,49 @@ pub fn poll(ctx: &mut PollContext) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stale_reply_keeps_the_last_level() {
+        let mut last = HashMap::new();
+        let unknown = Reading { on: true, ..Default::default() };
+        assert_eq!(stinger_kept(&mut last, "a", None), unknown);
+        let sixty = Reading { on: true, percent: Some(60), ..Default::default() };
+        assert_eq!(stinger_kept(&mut last, "a", Some(sixty)), sixty);
+        assert_eq!(stinger_kept(&mut last, "a", None), sixty);
+        assert_eq!(stinger_kept(&mut last, "b", None), unknown);
+    }
+
+    #[test]
+    fn stinger_stale_connection_reply_is_no_level() {
+        let mut link = [0u8; 20];
+        link[0] = 0xFF;
+        link[9] = 0x03;
+        link[11] = 0x01;
+        link[12] = 0x0E;
+        assert_eq!(stinger_battery(&link).and_then(|r| r.percent), Some(5)); // what was shown
+        assert_eq!(stinger_fresh(&link, &link), None);
+        let mut real = link;
+        real[11..13].copy_from_slice(&4121u16.to_le_bytes());
+        assert_eq!(stinger_fresh(&real, &link).and_then(|r| r.percent), Some(100));
+    }
+
     fn pad(head: &[u8], len: usize) -> Vec<u8> {
         let mut r = vec![0u8; len];
         r[..head.len()].copy_from_slice(head);
         r
+    }
+
+    #[test]
+    fn stinger2_charge_states() {
+        assert!(!stinger2_reading(62, Some(0)).charging);
+        assert!(stinger2_reading(62, Some(1)).charging && !stinger2_reading(62, Some(1)).full);
+        assert!(stinger2_reading(100, Some(2)).full);
+    }
+
+    #[test]
+    fn cloud3_replies() {
+        assert!(cloud3_reply(&[0x66, 0x89, 0x0F, 0xA0, 80], 0x89));
+        assert!(!cloud3_reply(&[0x66, 0x82, 1, 0, 0], 0x89));
+        assert!(!cloud3_reply(&[0x66, 0x89], 0x89));
     }
 
     #[test]

@@ -4,7 +4,124 @@ Measured on 2026-11-21 on Windows 11 (build 26300), x64, with the same devices c
 
 Each program was sampled every 2 s with [`measure.ps1`](measure.ps1), which reports the numbers Task Manager shows. "Steady" means after start-up (t ≥ 30 s).
 
-## Latest: side by side, v1.7.3 vs. C++ 1.1.1
+## Latest: side by side, v2.2 vs. C++ 1.1.1
+
+Measured on 2026-11-30, set up as for v2.1 below. Raw samples: [`side-by-side-rust-v2.2.csv`](side-by-side-rust-v2.2.csv), [`side-by-side-cpp-1.1.1-v2.2.csv`](side-by-side-cpp-1.1.1-v2.2.csv). The C++ app's CPU time varies from run to run (1.19–1.56 s a minute over two days).
+
+| | **Rust v2.2** | C++ 1.1.1 |
+|---|---:|---:|
+| RAM in Task Manager ("Memory" = private working set), median | **0.44 MB** | 2.84 MB |
+| RAM in Task Manager, average | **0.42 MB** | 2.80 MB |
+| RAM in Task Manager, max | **0.68 MB** | 3.11 MB |
+| Working set incl. shared system DLLs, average | **1.30 MB** | 10.27 MB |
+| Private bytes (commit), average | **4.18 MB** | 6.44 MB |
+| CPU time per minute | **0.44 s** | 1.37 s |
+| Threads (max) | **11** | 17 |
+| Handles (max) | **301** | 409 |
+| Program file | 3,032 KB | **2,630 KB** |
+
+### Memory under 1 MB: with CPU, GPU and RAM on
+
+One build at a time with the settings of a real installation (CPU, GPU and RAM widget on, ring style, mirrored on two monitors, automatic update check on), a small window opened and closed every 15 s, private working set sampled every 5 ms. "Once a second" is what Task Manager would show.
+
+| | **v2.2** | v2.2 before these changes |
+|---|---:|---:|
+| First 5 s: once a second, max | **0.68 MB** | 28.97 MB |
+| Later: median | **0.48 MB** | 2.41 MB |
+| Later: once a second, max | **1.06 MB** (1 of 95 over 1 MB) | 28.20 MB |
+| Later: any sample, max | **3.54 MB** | 28.32 MB |
+| Committed memory, max | **8.6 MB** | 30.9 MB |
+| CPU, busiest second of the first 5 s (of 12 threads) | **1.46 %** | 6.1 % |
+| CPU, busiest second later | 0.70 % | 0.64 % |
+| CPU time per minute later | 1.25 s | 0.89 s |
+
+(Here 1 MB is 1000 KB. v2.2: one run of 100 s; before: one of 70 s, on another day.) What changed: a thread looks at the resident private memory every 10 ms and hands everything back when it is over 700 KB; the graphics load comes from `D3DKMTQueryStatistics` instead of `nvml.dll`; the automatic update check runs in a process of its own. For the processor: the CPU temperature counter, 455 ms of CPU to open and never showing a value (wrong unit), is gone; a graphics card listed several times is asked once, and an engine that never ran only every 30 s (11 ms a read before, 3 ms now); the sensors' sliding digits get fewer frames. Looking every 30 ms instead took about 0.35 s a minute less, with more of the once-a-second looks over 1 MB (15 of 515). The sections below were measured before the memory thread.
+
+### Memory: the release list in a process of its own
+
+Each build ran alone for 100 s (after 15 s to start) while a small window was opened and closed every 15 s; two runs each, in turn.
+
+| | **v2.2** | v2.2 loading the list itself |
+|---|---:|---:|
+| RAM in Task Manager, median | **1.40 / 1.44 MB** | 1.71 / 1.69 MB |
+| RAM in Task Manager, 95 % of samples below | **1.54 / 1.61 MB** | 1.90 / 1.90 MB |
+| RAM in Task Manager, max | **1.71 / 1.78 MB** | 2.39 / 2.40 MB |
+| Private bytes (commit) | **3.98 / 3.96 MB** | 4.86 / 4.85 MB |
+| CPU time per minute, counted in cycles | 144 / 135 ms | 134 / 154 ms |
+
+(Here 1 MB is 1000 KB.) Fetching the list for the Help menu loaded 16 network and TLS libraries (`webio.dll`, `schannel.dll`, `ncrypt.dll`, `DNSAPI.dll` and others) into the widget, where they stayed.
+
+### Before and after the v2.2 optimizations
+
+Each build ran alone for 100 s (after 15 s to start) while a small window was opened and closed every 15 s; two runs each, in turn. No Bluetooth device was connected (several were paired).
+
+| | **v2.2** | v2.2 without them |
+|---|---:|---:|
+| CPU time per minute | **122 / 131 ms** | 216 / 159 ms |
+| CPU time per minute, counted in cycles | **163 / 165 ms** | 277 / 210 ms |
+| RAM in Task Manager, median | 1.70 / 1.74 MB | 1.74 / 1.78 MB |
+
+What changed: the paired Bluetooth devices are listed once and only their connection is read until one connects; USB and HID devices are listed without building device sets; the taskbar's alignment and auto-hide settings are read once a tick.
+
+## Earlier: side by side, v2.1 vs. C++ 1.1.1
+
+Measured on 2026-11-29, both programs running at the same time on the same PC (Windows 11 build 26300, x64, two monitors), the same devices connected (Logitech receiver, SteelSeries 2.4 GHz headset dongle, Bluetooth), default refresh (every minute), the CPU / GPU / RAM widget off. The C++ app was given 75 s to start, then both were sampled every 2 s for 3 minutes with [`compare.ps1`](compare.ps1) (44 samples each). Raw samples: [`side-by-side-rust-v2.1.csv`](side-by-side-rust-v2.1.csv), [`side-by-side-cpp-1.1.1-v2.1.csv`](side-by-side-cpp-1.1.1-v2.1.csv).
+
+| | **Rust v2.1** | C++ 1.1.1 |
+|---|---:|---:|
+| RAM in Task Manager ("Memory" = private working set), median | **1.38 MB** | 2.45 MB |
+| RAM in Task Manager, average | **1.34 MB** | 2.44 MB |
+| RAM in Task Manager, max | **2.01 MB** | 3.28 MB |
+| Working set incl. shared system DLLs, average | **4.72 MB** | 9.72 MB |
+| Private bytes (commit), average | **4.78 MB** | 6.73 MB |
+| CPU time per minute | **0.21 s** | 1.20 s |
+| Threads (max) | **12** | 17 |
+| Handles (max) | **391** | 420 |
+| Program file | 2,936 KB | **2,630 KB** |
+
+### What changed after the measurements below
+
+Each run alone, about 100 s after 30 s to start, sampled every 0.9 s, before and after the memory is handed back again (a second after each receiver check, else every 10 s):
+
+| | without | **v2.1** | without, with CPU / GPU / RAM | **v2.1, with CPU / GPU / RAM** |
+|---|---:|---:|---:|---:|
+| RAM in Task Manager, median | 2.19 MB | **0.91 MB** | 3.14 MB | **1.50 MB** |
+| RAM in Task Manager, max | 2.43 MB | **2.35 MB** | 3.35 MB | **3.11 MB** |
+| CPU time per minute | 0.18 s | **0.13 s** | 0.59 s | **0.40 s** |
+
+The differences in CPU time between these runs are within their spread. The CPU / GPU / RAM widget's redraw loop on a nearly full taskbar, reproduced with a pretend taskbar item: 58 s of CPU a minute and 27.8 MB before the fix, 0.55 s and 2.6 MB after it.
+
+## Earlier: side by side, after v2.0 vs. C++ 1.1.1
+
+Measured on 2026-11-29, both programs running at the same time on the same PC (Windows 11 build 26300, x64, two monitors), same devices connected (Logitech receiver, SteelSeries 2.4 GHz headset dongle, Bluetooth), default refresh (every minute). The C++ app was given 75 s to start, then both were sampled every 2 s for 3 minutes with [`compare.ps1`](compare.ps1) (44 samples each). Raw samples: [`side-by-side-rust-next.csv`](side-by-side-rust-next.csv), [`side-by-side-cpp-1.1.1-2026-11-29.csv`](side-by-side-cpp-1.1.1-2026-11-29.csv).
+
+| | **Rust, after v2.0** | C++ 1.1.1 |
+|---|---:|---:|
+| RAM in Task Manager ("Memory" = private working set), median | **2.32 MB** | 2.67 MB |
+| RAM in Task Manager, average | **2.28 MB** | 2.57 MB |
+| RAM in Task Manager, max | **2.46 MB** | 3.32 MB |
+| Working set incl. shared system DLLs, average | **10.51 MB** | 10.59 MB |
+| Private bytes (commit), average | **4.74 MB** | 6.48 MB |
+| CPU time per minute | **0.27 s** | 1.32 s |
+| Threads (max) | **12** | 15 |
+| Handles (max) | **379** | 404 |
+| Program file | 2,914 KB | **2,630 KB** |
+
+### Processor spikes and memory jumps (v2.0 vs. after)
+
+Each build ran alone for 100 s (after 15 s to start) while a small window was opened and closed every 15 s, so that the taskbar changed. Memory and CPU cycles were sampled every 0.2 s; the processor has 12 threads.
+
+| | **after v2.0** | v2.0 |
+|---|---:|---:|
+| CPU time per minute | **165 ms** | 1061 ms |
+| Busiest second | **27 ms (0.22 %)** | 153 ms (1.27 %) |
+| Page faults per second | **52** | 2467 |
+| Samples where memory moved by more than 400 KB | **2 of 500** | 46 of 500 |
+| RAM in Task Manager, median / max | 2.34 / 3.89 MB (start-up) | 0.08 / 2.09 MB |
+
+What changed: the taskbar's items are fetched from its Windows 11 XAML window in one call; next to the clock they are checked once after a window opens or closes instead of four times; memory is no longer handed back after every read; Windows' segment heap.
+
+## Earlier: side by side, v1.7.3 vs. C++ 1.1.1
 
 Measured on 2026-11-25, both programs running at the same time on the same PC (Windows 11 build 26300, x64, two monitors), same devices connected (Logitech PRO 2 LIGHTSPEED receiver, SteelSeries 2.4 GHz headset dongle, Bluetooth), default settings (refresh every minute). The C++ app was given 75 s to start, then both were sampled every 2 s for 3 minutes with [`compare.ps1`](compare.ps1) (44 samples each). Raw samples: [`side-by-side-rust-v1.7.3.csv`](side-by-side-rust-v1.7.3.csv), [`side-by-side-cpp-1.1.1.csv`](side-by-side-cpp-1.1.1.csv).
 
