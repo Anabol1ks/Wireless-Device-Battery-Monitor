@@ -27,7 +27,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: false
-      - name: Mirror upstream main and track the latest stable release
+      - name: Mirror upstream main when safe and track the latest stable release
         id: sync
         shell: bash
         env:
@@ -37,7 +37,19 @@ jobs:
           git fetch --no-tags origin main island-topbar
           git fetch --no-tags https://github.com/ferloom/Wireless-Device-Battery-Monitor.git +refs/heads/main:refs/remotes/upstream/main
           git merge-base --is-ancestor origin/main upstream/main || { echo "::error::Fork main diverged; refusing to overwrite"; exit 1; }
-          git push origin refs/remotes/upstream/main:refs/heads/main
+          mirror_sha="$(git rev-parse origin/main)"
+          upstream_sha="$(git rev-parse upstream/main)"
+          workflow_commit="$(git rev-list --max-count=1 --full-history "$mirror_sha..$upstream_sha" -- .github/workflows/)"
+          if [[ "$mirror_sha" == "$upstream_sha" ]]; then
+            echo 'Mirror main: already up to date.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$workflow_commit" ]]; then
+            echo '::warning::Mirror main requires manual review: upstream changes GitHub Actions workflow files.'
+            echo "Mirror main: [manual review required](https://github.com/$GITHUB_REPOSITORY/compare/main...ferloom:main) for upstream workflow changes. Stable release checks continue." >> "$GITHUB_STEP_SUMMARY"
+          else
+            git push origin "$upstream_sha:refs/heads/main"
+            mirror_sha="$upstream_sha"
+            echo 'Mirror main: fast-forwarded.' >> "$GITHUB_STEP_SUMMARY"
+          fi
           tag="$(gh api repos/ferloom/Wireless-Device-Battery-Monitor/releases/latest --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "::error::Unexpected upstream release tag"; exit 1; }
           git fetch --no-tags https://github.com/ferloom/Wireless-Device-Battery-Monitor.git "refs/tags/$tag:refs/upstream/stable"
@@ -57,11 +69,19 @@ jobs:
             echo "::error::Candidate branch differs from upstream release; refusing to overwrite"
             exit 1
           fi
+          compare_ref="$branch"
           if [[ -z "$current" ]]; then
-            git push origin "$sha:refs/heads/$branch"
+            if git merge-base --is-ancestor "$sha" "$mirror_sha" &&
+               git diff --quiet "$mirror_sha" "$sha" -- .github/workflows/; then
+              git push --force-with-lease="refs/heads/$branch:" origin "$sha:refs/heads/$branch"
+            else
+              compare_ref="ferloom:$tag"
+              echo '::warning::Candidate branch not pushed: the stable commit is not mirrored or its workflow files differ. Windows tests use the verified upstream tag directly.'
+              echo 'Candidate branch: manual review required; no branch was created.' >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           echo 'pending=true' >> "$GITHUB_OUTPUT"
-          echo "New stable release available: review [the comparison](https://github.com/$GITHUB_REPOSITORY/compare/island-topbar...$branch?expand=1)." >> "$GITHUB_STEP_SUMMARY"
+          echo "New stable release available: review [the comparison](https://github.com/$GITHUB_REPOSITORY/compare/island-topbar...$compare_ref?expand=1)." >> "$GITHUB_STEP_SUMMARY"
           echo 'No integration branch or release was modified.' >> "$GITHUB_STEP_SUMMARY"
   candidate-tests:
     needs: sync
@@ -72,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: island-topbar
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Test a temporary integration
