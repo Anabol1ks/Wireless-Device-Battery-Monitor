@@ -110,7 +110,63 @@ fn query(ctx: &PollContext, pid: u16) -> Option<Option<i32>> {
     Some(None)
 }
 
+/// EC-CW (EC1 / EC2 / EC3-CW): cable 8005, receiver 8006 (#568). From the original C++ BatteryHub
+/// (GPL-3.0, src/drivers/zowie.cpp, after github.com/yleshchuk/zowie-battery). Unnumbered 64-byte
+/// reports; only `A5 03` is sent (other EC-CW commands reboot the receiver):
+///
+///   reply  [0..2] battery voltage in mV (LE; 0 = mouse not linked), [2] level %
+///
+/// Not confirmed on hardware here.
+const CW_PIDS: [u16; 2] = [0x8005, 0x8006];
+
+/// `(mV, level)` from an EC-CW reply (report id 0 stripped); a voltage of 0 means not linked.
+pub fn cw_parse(r: &[u8]) -> Option<(i32, i32)> {
+    if r.len() < 3 {
+        return None;
+    }
+    let mv = i32::from(u16::from_le_bytes([r[0], r[1]]));
+    if mv != 0 && !(3000..=4500).contains(&mv) {
+        return None;
+    }
+    let level = if (1..=100).contains(&r[2]) { i32::from(r[2]) } else { percent(mv) };
+    Some((mv, level))
+}
+
+fn poll_cw(ctx: &mut PollContext) {
+    for pid in CW_PIDS {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        if ctx.out.iter().any(|o| o.key == "zowie:ec-cw") {
+            ctx.claim(VID, pid);
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| (c.page() >= 0xFF00 || c.page() == 0x00FF) && c.out_len() == 65);
+        let Some((mv, level)) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&[0x00, 0xA5, 0x03], 1000, cw_parse)) else { continue };
+        let cable = pid == 0x8005;
+        // An unlinked cable says nothing about the mouse on its receiver.
+        if cable && mv == 0 {
+            continue;
+        }
+        let s = DeviceStatus {
+            key: "zowie:ec-cw".into(),
+            name: "ZOWIE EC-CW".into(),
+            kind: DeviceKind::Mouse,
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            percent: if mv == 0 { -1 } else { level },
+            millivolts: mv,
+            charging: cable,
+            connected: mv != 0,
+            ..Default::default()
+        };
+        ctx.add(s, VID, pid);
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_cw(ctx);
     for pid in [DW_RECEIVER, U2_RECEIVER] {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -150,6 +206,14 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ec_cw_replies() {
+        assert_eq!(cw_parse(&[0xA0, 0x0F, 64]), Some((4000, 64)));
+        assert_eq!(cw_parse(&[0xA0, 0x0F, 0]), Some((4000, 75))); // no level byte: from the voltage
+        assert_eq!(cw_parse(&[0, 0, 0]).map(|v| v.0), Some(0)); // not linked
+        assert_eq!(cw_parse(&[0xFF, 0xFF, 50]), None);
+    }
 
     #[test]
     fn request_frame() {

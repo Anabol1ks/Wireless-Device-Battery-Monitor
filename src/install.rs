@@ -24,6 +24,24 @@ pub const STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersi
 /// Parent of the settings key (removed when empty).
 pub const ROOT_KEY: &str = r"Software\BatteryHub";
 
+/// Whether Windows will run this copy at sign-in, including Task Manager's disable switch.
+pub fn autostart_enabled(name: &str, exe: &std::path::Path) -> bool {
+    let Some(command) = crate::util::reg_get_string(RUN_KEY, name) else { return false };
+    let approval = crate::util::reg_get_binary(STARTUP_APPROVED_KEY, name);
+    run_entry_enabled(exe, &command, approval.as_deref())
+}
+
+fn run_entry_enabled(exe: &std::path::Path, command: &str, approval: Option<&[u8]>) -> bool {
+    if matches!(approval.and_then(|a| a.first()), Some(3 | 7)) {
+        return false;
+    }
+    let command = command.trim().to_lowercase();
+    let path = exe.to_string_lossy().to_lowercase();
+    // Both setup and the widget quote the executable. Also accept unquoted paths and launch arguments.
+    command.strip_prefix(&format!("\"{path}\"")).or_else(|| command.strip_prefix(&path))
+        .is_some_and(|args| args.is_empty() || args.starts_with(char::is_whitespace))
+}
+
 /// "v1.0" for this build's version "1.0.0".
 pub fn version_label() -> String {
     label_of(VERSION)
@@ -62,7 +80,7 @@ pub const TASKBAR: Edition = Edition {
     settings_key: r"Software\BatteryHub\Taskbar",
     window_class: "BatteryHub.Taskbar.Main",
     run_value: Some("BatteryHub Taskbar"),
-    description: "Battery levels of your wireless devices, right on the taskbar",
+    description: crate::i18n::n_("Battery levels of your wireless devices, right on the taskbar"),
 };
 
 impl Edition {
@@ -283,7 +301,17 @@ impl Key {
 }
 
 pub fn delete_tree(hive: HKEY, path: &str) -> bool {
-    unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) == ERROR_SUCCESS }
+    matches!(delete_tree_if_present(hive, path), Ok(true))
+}
+
+/// Returns false when the key was already absent, preserving I/O errors for the uninstaller.
+pub fn delete_tree_if_present(hive: HKEY, path: &str) -> std::io::Result<bool> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    match unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) } {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        err => Err(std::io::Error::from_raw_os_error(err.0 as i32)),
+    }
 }
 
 // ---- shortcut ----------------------------------------------------------------------------------
@@ -338,15 +366,21 @@ pub fn fmt_bytes(n: u64) -> String {
 
 /// Full path of a process's program file, if it can be read.
 pub fn process_image(pid: u32) -> Option<PathBuf> {
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let path = process_image_from_handle(h);
         let _ = windows::Win32::Foundation::CloseHandle(h);
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        path
     }
+}
+
+fn process_image_from_handle(h: windows::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()? };
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
 /// Same file (case-insensitive, after resolving `..`, links and short names where possible).
@@ -380,15 +414,30 @@ pub fn processes_running(exe: &std::path::Path) -> Vec<u32> {
     out
 }
 
-fn terminate(pid: u32) -> bool {
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+fn terminate(pid: u32, exe: &std::path::Path) -> bool {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else { return false };
-        let ok = TerminateProcess(h, 1).is_ok();
-        let _ = WaitForSingleObject(h, 3000);
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let Ok(h) = OpenProcess(rights, false, pid) else { return false };
+        let ok = act_on_matching_process(h, exe, process_image_from_handle, |h| {
+            let ok = TerminateProcess(h, 1).is_ok();
+            let _ = WaitForSingleObject(h, 3000);
+            ok
+        });
         let _ = windows::Win32::Foundation::CloseHandle(h);
         ok
     }
+}
+
+fn act_on_matching_process<H: Copy>(
+    handle: H,
+    exe: &std::path::Path,
+    image: impl FnOnce(H) -> Option<PathBuf>,
+    action: impl FnOnce(H) -> bool,
+) -> bool {
+    image(handle).is_some_and(|path| same_path(&path, exe)) && action(handle)
 }
 
 /// Window classes of BatteryHub's windows (the program and the windows it opens in their own
@@ -444,7 +493,7 @@ pub fn stop_running(ed: &Edition, exe: &std::path::Path, log: &Log) -> bool {
     }
     for pid in processes_running(exe) {
         log.warn(format!("Process {pid} ({}) did not exit in time, ending it...", exe.display()));
-        if terminate(pid) {
+        if terminate(pid, exe) {
             log.ok(format!("Process {pid} ended."));
         } else {
             log.error(format!("Could not end process {pid}."));
@@ -529,26 +578,12 @@ impl Key {
 
 /// Product version from an exe's version resource ("1.0.1" or "1.0.1.1"), if it has one.
 pub fn file_version(path: &std::path::Path) -> Option<String> {
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
-    let name = HSTRING::from(path.as_os_str());
-    unsafe {
-        let size = GetFileVersionInfoSizeW(&name, None);
-        if size == 0 {
-            return None;
-        }
-        let mut data = vec![0u8; size as usize];
-        GetFileVersionInfoW(&name, None, size, data.as_mut_ptr().cast()).ok()?;
-        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(data.as_ptr().cast(), windows::core::w!("\\"), &mut info, &mut len).as_bool() || info.is_null() {
-            return None;
-        }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        let v = format!("{}.{}.{}.{}", f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF);
-        // "1.0.1.0" -> "1.0.1"; a fourth part is kept when set ("1.0.1.1").
-        Some(v.strip_suffix(".0").map(str::to_string).unwrap_or(v))
-    }
+    let [major, minor, patch, build] = file_version::product_version(path)?;
+    Some(if build == 0 { format!("{major}.{minor}.{patch}") } else { format!("{major}.{minor}.{patch}.{build}") })
 }
+
+#[path = "../res/file_version.rs"]
+mod file_version;
 
 #[cfg(test)]
 mod tests {
@@ -564,6 +599,20 @@ mod tests {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn autostart_uses_the_run_target_and_task_manager_approval() {
+        let exe = std::path::Path::new(r"C:\Apps\BatteryHub Taskbar\BatteryHub.exe");
+        let command = r#""c:\apps\BatteryHub Taskbar\BatteryHub.exe" --quiet"#;
+        assert!(run_entry_enabled(exe, command, None));
+        assert!(run_entry_enabled(exe, command, Some(&[2, 0, 0, 0])));
+        assert!(run_entry_enabled(exe, exe.to_str().unwrap(), Some(&[6, 0, 0, 0])));
+        for state in [3, 7] {
+            assert!(!run_entry_enabled(exe, command, Some(&[state, 0, 0, 0])));
+        }
+        assert!(!run_entry_enabled(exe, r"C:\Apps\BatteryHub Taskbar\BatteryHub.exe.old", None));
+        assert!(!run_entry_enabled(exe, r#"other.exe "c:\apps\BatteryHub Taskbar\BatteryHub.exe""#, None));
+    }
 
     #[test]
     fn create_write_read_delete() {
@@ -618,6 +667,20 @@ mod safety_tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"old program");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the temporary file was removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_action_uses_the_same_handle_as_image_validation() {
+        let path = std::path::Path::new(r"C:\BatteryHub\taskbar.exe");
+        let current = std::cell::Cell::new(1);
+        let handle = current.get();
+        assert!(act_on_matching_process(handle, path, |same_handle| {
+            assert_eq!(same_handle, 1);
+            current.set(2); // the numerical PID now resolves to a different process
+            Some(path.to_path_buf())
+        }, |same_handle| same_handle == 1 && current.get() == 2));
+        assert!(!act_on_matching_process(current.get(), path, |_| Some(PathBuf::from(r"C:\Other\taskbar.exe")), |_| panic!("wrong program")));
+        assert!(!act_on_matching_process(current.get(), path, |_| None, |_| panic!("image is unconfirmed")));
     }
 
     #[test]

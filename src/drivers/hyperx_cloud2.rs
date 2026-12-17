@@ -13,7 +13,14 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
 
 const VID: u16 = 0x0951;
-const PID: u16 = 0x1718;
+/// (pid, key, name). Cloud Flight S (16EA / 16EB, #257, #282) takes the same frames on its
+/// FF13:0001 collection, as the original C++ BatteryHub reads it (GPL-3.0, src/drivers/hyperx.cpp,
+/// after HyperHeadset, MIT); not tried on hardware here.
+const MODELS: [(u16, &str, &str); 3] = [
+    (0x1718, "hyperx:cloud2w-1718", "HyperX Cloud II Wireless"),
+    (0x16EA, "hyperx:flight-s", "HyperX Cloud Flight S"),
+    (0x16EB, "hyperx:flight-s", "HyperX Cloud Flight S"),
+];
 const OUT_LEN: usize = 62;
 const LEVEL: u8 = 0x02;
 const CHARGING: u8 = 0x03;
@@ -52,19 +59,26 @@ fn read(c: &HidColl) -> Option<(i32, bool)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
+    for (pid, key, name) in MODELS {
+        poll_model(ctx, pid, key, name);
+    }
+}
+
+fn poll_model(ctx: &mut PollContext, pid: u16, key: &str, name: &str) {
+    if ctx.is_claimed(VID, pid) {
         return;
     }
-    let colls = ctx.find(VID, PID, |c| c.out_len() as usize == OUT_LEN && c.in_len() >= 8);
+    // The Flight S has other 62-byte collections: only its FF13:0001 one is written to.
+    let colls = ctx.find(VID, pid, |c| c.out_len() as usize == OUT_LEN && c.in_len() >= 8 && (pid == 0x1718 || (c.page() == 0xFF13 && c.usage() == 0x0001)));
     if colls.is_empty() {
         return;
     }
     let base = DeviceStatus {
-        key: "hyperx:cloud2w-1718".into(),
-        name: "HyperX Cloud II Wireless".into(),
+        key: key.into(),
+        name: name.into(),
         kind: DeviceKind::Headset,
         via: "2.4 GHz dongle".into(),
-        hw: Some((VID, PID)),
+        hw: Some((VID, pid)),
         grace_sec: 600,
         ..Default::default()
     };
@@ -75,7 +89,7 @@ pub fn poll(ctx: &mut PollContext) {
         Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
         None => DeviceStatus { connected: false, ..base },
     };
-    ctx.add(s, VID, PID);
+    ctx.add(s, VID, pid);
 }
 
 #[cfg(test)]

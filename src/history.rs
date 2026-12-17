@@ -60,6 +60,10 @@ struct Series {
 pub struct History {
     devices: HashMap<String, Series>,
     dirty: bool,
+    generation: u64,
+    // A read failed at startup. Until recovery, devices holds just the new samples,
+    // with the normal sampling interval and seven-day retention.
+    awaiting_load: bool,
 }
 
 pub fn now_secs() -> u64 {
@@ -83,24 +87,32 @@ impl History {
         let s = self.devices.entry(key.to_string()).or_default();
         let Some(&last) = s.pts.last() else {
             s.pts.push(Point { flags: flags | START, ..obs });
-            self.dirty = true;
+            self.mark_dirty();
             return true;
         };
         let seen = s.pending.map(|p| p.t).unwrap_or(last.t);
-        if now < seen || now - seen > gap {
+        if now < seen {
+            // The clock moved back. Replace the overlapping tail with a new stretch.
+            s.pending = None;
+            s.pts.truncate(s.pts.partition_point(|p| p.t < now));
+            s.pts.push(Point { flags: flags | START, ..obs });
+            self.mark_dirty();
+            return true;
+        }
+        if now - seen > gap {
             // Not read for a while: the stretch ended at the last reading, a new one starts.
             if let Some(p) = s.pending.take() {
                 s.pts.push(p);
             }
             s.pts.push(Point { flags: flags | START, ..obs });
-            self.dirty = true;
+            self.mark_dirty();
             return true;
         }
         let state = |p: &Point| p.flags & (CHARGING | FULL);
         if last.level != obs.level || state(&last) != state(&obs) || now - last.t >= STEP_SECS {
             s.pending = None;
             s.pts.push(obs);
-            self.dirty = true;
+            self.mark_dirty();
             true
         } else {
             s.pending = Some(obs);
@@ -110,11 +122,15 @@ impl History {
 
     /// Stores the readings kept in memory (before saving or exiting).
     pub fn flush(&mut self) {
+        let mut changed = false;
         for s in self.devices.values_mut() {
             if let Some(p) = s.pending.take() {
                 s.pts.push(p);
-                self.dirty = true;
+                changed = true;
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -138,7 +154,9 @@ impl History {
         let before = self.devices.len();
         self.devices.retain(|_, s| !s.pts.is_empty() || s.pending.is_some());
         changed |= before != self.devices.len();
-        self.dirty |= changed;
+        if changed {
+            self.mark_dirty();
+        }
         changed
     }
 
@@ -170,8 +188,9 @@ impl History {
             let Some(other) = self.devices.remove(&src) else { continue };
             moved = true;
             let keep = self.devices.entry(dst).or_default();
-            let mut pts: Vec<Point> = keep.pts.drain(..).chain(other.pts).collect();
+            let mut pts: Vec<Point> = keep.pts.drain(..).rev().chain(other.pts.into_iter().rev()).collect();
             pts.sort_by_key(|p| p.t);
+            pts.dedup_by_key(|p| p.t);
             let mut prev: Option<u64> = None;
             for p in &mut pts {
                 p.flags &= !START;
@@ -188,9 +207,37 @@ impl History {
             }
         }
         if moved {
-            self.dirty = true;
+            self.mark_dirty();
         }
         moved
+    }
+
+    /// Puts a copy of the readings of `key` (and its earbuds) by, before a join mixes them (#818).
+    /// The copies are named under the device, so they age out and are deleted with it.
+    pub fn keep_before_join(&mut self, key: &str) {
+        self.flush();
+        for suffix in ["", "#L", "#R"] {
+            if let Some(s) = self.devices.get(&format!("{key}{suffix}")).cloned() {
+                self.devices.insert(format!("{key}{suffix}#before"), s);
+                self.mark_dirty();
+            }
+        }
+    }
+
+    /// Separating: what was read since the join goes, what keep_before_join put by comes back.
+    pub fn back_to_before_join(&mut self, key: &str) {
+        self.flush();
+        for suffix in ["", "#L", "#R"] {
+            let name = format!("{key}{suffix}");
+            let kept = self.devices.remove(&format!("{name}#before"));
+            let had = self.devices.remove(&name).is_some();
+            if had || kept.is_some() {
+                self.mark_dirty();
+            }
+            if let Some(s) = kept {
+                self.devices.insert(name, s);
+            }
+        }
     }
 
     /// Latest reading of a device (stored or not).
@@ -206,7 +253,18 @@ impl History {
         let before = self.devices.len();
         self.devices.retain(|k, _| k != key && !k.starts_with(&part));
         let changed = before != self.devices.len();
-        self.dirty |= changed;
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Also erases each joined connection's backups, so separating cannot restore erased readings.
+    pub fn remove_connections(&mut self, keys: &[String]) -> bool {
+        let mut changed = false;
+        for key in keys {
+            changed |= self.remove(key);
+        }
         changed
     }
 
@@ -216,7 +274,7 @@ impl History {
 
     /// Changes not saved yet.
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.awaiting_load
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -304,15 +362,23 @@ impl History {
 
     /// Loads the history; on the first start after v1.5, converts the old registry value.
     pub fn load(edition: &str, settings_key: &str) -> Self {
-        let path = Self::path(edition);
-        if let Ok(b) = std::fs::read(&path) {
-            return Self::decode(&b);
+        Self::load_from(&Self::path(edition), settings_key)
+    }
+
+    fn load_from(path: &Path, settings_key: &str) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) => return Self::decode(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                crate::util::debug_log(|| format!("cannot load battery history, will retry: {error}"));
+                return Self { awaiting_load: true, ..Self::default() };
+            }
         }
         match crate::util::reg_get_binary(settings_key, OLD_VALUE) {
             Some(b) => {
                 let mut h = Self::decode_v1(&b);
-                h.dirty = true;
-                if h.save_to(&path).is_ok() {
+                h.mark_dirty();
+                if h.save_to(path).is_ok() {
                     crate::util::reg_delete_value(settings_key, OLD_VALUE);
                 }
                 h
@@ -323,32 +389,122 @@ impl History {
 
     /// Writes the history now (used at exit); clears the dirty flag on success.
     pub fn save_to(&mut self, path: &Path) -> std::io::Result<()> {
+        self.recover(path)?;
         write_atomic(path, &self.encode())?;
         self.dirty = false;
         Ok(())
     }
 
-    /// Hands the encoded history to a short-lived thread that writes it, so the UI thread never
-    /// waits for the disk. Returns false while an earlier write is still running (try later).
-    pub fn save_in_background(&mut self, path: PathBuf, done: impl FnOnce(bool) + Send + 'static) -> bool {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static BUSY: AtomicBool = AtomicBool::new(false);
-        if BUSY.swap(true, Ordering::AcqRel) {
+    /// Retry a failed startup read before saving or changing a device's persisted history.
+    /// The readings collected since startup form a new stretch on the recovered timeline.
+    pub fn recover(&mut self, path: &Path) -> std::io::Result<()> {
+        if !self.awaiting_load {
+            return Ok(());
+        }
+        let mut loaded = match std::fs::read(path) {
+            Ok(bytes) => Self::decode(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
+        for (key, mut live) in self.devices.drain() {
+            let Some(first) = live.pts.first_mut().or(live.pending.as_mut()) else { continue };
+            first.flags |= START;
+            let saved = loaded.devices.entry(key).or_default();
+            if saved.pts.last().is_some_and(|p| p.t > first.t) {
+                saved.pts.truncate(saved.pts.partition_point(|p| p.t < first.t));
+            }
+            saved.pts.append(&mut live.pts);
+            saved.pending = live.pending;
+            loaded.mark_dirty();
+        }
+        loaded.prune(now_secs());
+        *self = loaded;
+        Ok(())
+    }
+
+    /// Marks the history as changed so a save of an earlier snapshot cannot clear it.
+    pub fn mark_dirty(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = true;
+    }
+}
+
+/// Serializes background and immediate saves for one history file.
+#[derive(Default)]
+pub struct HistoryWriter {
+    pending: Option<PendingSave>,
+    retry_load_after: Option<std::time::Instant>,
+}
+
+struct PendingSave {
+    generation: u64,
+    ready: std::sync::mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+impl HistoryWriter {
+    pub fn start(&mut self, history: &mut History, path: PathBuf, notify: impl FnOnce() + Send + 'static) -> bool {
+        if history.awaiting_load {
+            let now = std::time::Instant::now();
+            if self.retry_load_after.is_some_and(|next| now < next) {
+                return false;
+            }
+            if history.recover(&path).is_err() {
+                self.retry_load_after = Some(now + std::time::Duration::from_secs(10));
+                return false;
+            }
+        }
+        self.retry_load_after = None;
+        self.start_write(history, move |data| write_atomic(&path, &data), notify)
+    }
+
+    fn start_write(
+        &mut self,
+        history: &History,
+        write: impl FnOnce(Vec<u8>) -> std::io::Result<()> + Send + 'static,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        if self.pending.is_some() || !history.is_dirty() {
             return false;
         }
-        let data = self.encode();
-        self.dirty = false;
-        std::thread::spawn(move || {
-            let ok = write_atomic(&path, &data).is_ok();
-            BUSY.store(false, Ordering::Release);
-            done(ok);
+        let snapshot = history.clone();
+        let (sender, ready) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = write(snapshot.encode());
+            let _ = sender.send(());
+            notify();
+            result
         });
+        self.pending = Some(PendingSave { generation: history.generation, ready, thread });
         true
     }
 
-    /// Marks the history as changed again (a background write failed).
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+    /// A signal is only a wake-up. Ignore it until the worker has supplied a completion.
+    pub fn finish_ready(&mut self, history: &mut History) -> Option<std::io::Result<()>> {
+        if let Err(std::sync::mpsc::TryRecvError::Empty) = self.pending.as_ref()?.ready.try_recv() {
+            return None;
+        }
+        self.finish(history)
+    }
+
+    fn finish(&mut self, history: &mut History) -> Option<std::io::Result<()>> {
+        let pending = self.pending.take()?;
+        let result = pending.thread.join().unwrap_or_else(|_| Err(std::io::Error::other("history writer panicked")));
+        if result.is_ok() && history.generation == pending.generation {
+            history.dirty = false;
+        }
+        Some(result)
+    }
+
+    /// Waits for the older snapshot, then writes the latest generation if it is still dirty.
+    pub fn save_now(&mut self, history: &mut History, path: &Path) -> std::io::Result<()> {
+        history.recover(path)?;
+        history.flush();
+        let _ = self.finish(history);
+        if history.is_dirty() {
+            history.save_to(path)?;
+        }
+        Ok(())
     }
 }
 
@@ -402,9 +558,79 @@ pub fn segments(pts: &[Point], from: u64, to: u64) -> Vec<Vec<Point>> {
     out
 }
 
+/// A level held this long stays flat in a curve; shorter plateaus are crossed on a slope.
+const FLAT_SECS: u64 = 3600;
+
+/// The line a chart draws for one stretch of `segments`: a smooth curve, not steps. It goes through
+/// the changes (of level or charging), with the 1-2-1 average of the sensor charts. Both ends of
+/// a long plateau and the first and last reading keep their measured level.
+pub fn curve(seg: &[Point]) -> Vec<(Point, f64)> {
+    let mut runs = seg.chunk_by(|a, b| a.level == b.level && a.charging() == b.charging()).peekable();
+    let mut knots = Vec::new();
+    while let Some(run) = runs.next() {
+        let first = run[0];
+        let last = run[run.len() - 1];
+        let flat = last.t.saturating_sub(first.t) >= FLAT_SECS;
+        knots.push((first, flat));
+        if run.len() > 1 && (flat || runs.peek().is_none()) {
+            knots.push((last, flat));
+        }
+    }
+    let at = |i: usize| f64::from(knots[i].0.level);
+    knots
+        .iter()
+        .enumerate()
+        .map(|(i, &(p, flat))| {
+            let y = if flat || i == 0 || i + 1 == knots.len() { at(i) } else { (at(i - 1) + 2.0 * at(i) + at(i + 1)) / 4.0 };
+            (p, y)
+        })
+        .collect()
+}
+
+/// The height of a `curve` at time `t`; None outside it.
+pub fn curve_at(line: &[(Point, f64)], t: u64) -> Option<f64> {
+    let i = line.iter().rposition(|(p, _)| p.t <= t)?;
+    let (a, ya) = line[i];
+    match line.get(i + 1) {
+        Some((b, yb)) => Some(ya + (yb - ya) * (t - a.t) as f64 / (b.t - a.t).max(1) as f64),
+        None => (t == a.t).then_some(ya),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curve_slopes_between_changes_and_keeps_long_plateaus_flat() {
+        let p = |t, level| Point { t, level, flags: 0 };
+        // A staircase of short plateaus: only the changes stay, so it is one slope.
+        let line = curve(&[p(0, 80), p(600, 80), p(1200, 75), p(1800, 75), p(2400, 70), p(3000, 70)]);
+        assert_eq!(line.iter().map(|(p, y)| (p.t, *y)).collect::<Vec<_>>(), [(0, 80.0), (1200, 75.0), (2400, 71.25), (3000, 70.0)]);
+        assert_eq!(curve_at(&line, 600), Some(77.5));
+        assert_eq!(curve_at(&line, 3000), Some(70.0));
+        assert_eq!(curve_at(&line, 3001), None);
+        // Hours at one level: both ends of the plateau stay.
+        let line = curve(&[p(0, 80), p(20_000, 80), p(20_600, 60)]);
+        assert_eq!(line.iter().map(|(p, _)| p.t).collect::<Vec<_>>(), [0, 20_000, 20_600]);
+        assert!(curve(&[]).is_empty());
+        assert_eq!(curve(&[p(5, 40)]), [(p(5, 40), 40.0)]);
+    }
+
+    #[test]
+    fn smoothing_preserves_the_measured_level_through_a_long_plateau() {
+        let p = |t, level| Point { t, level, flags: 0 };
+        for duration in [FLAT_SECS, 2 * FLAT_SECS] {
+            let end = 600 + duration;
+            let mut pts = vec![p(0, 90)];
+            pts.extend((600..=end).step_by(600).map(|t| p(t, 80)));
+            pts.push(p(end + 600, 60));
+            let line = curve(&pts);
+            for t in [600, 600 + duration / 2, end] {
+                assert_eq!(curve_at(&line, t), Some(80.0));
+            }
+        }
+    }
 
     const GAP: u64 = 16 * 60;
 
@@ -420,6 +646,21 @@ mod tests {
         assert_eq!(h.points("m").len(), 4);
         assert!(h.points("m")[0].starts());
         assert!(h.points("m")[3].charging());
+    }
+
+    #[test]
+    fn clock_rollback_replaces_overlapping_readings() {
+        let mut h = History::default();
+        assert!(h.record("m", 900, 90, false, false, GAP));
+        assert!(h.record("m", 1000, 80, false, false, GAP));
+        assert!(!h.record("m", 1010, 80, false, false, GAP));
+        assert!(h.record("m", 990, 70, false, false, GAP));
+        h.flush();
+
+        let previous = Point { t: 900, level: 90, flags: START };
+        let current = Point { t: 990, level: 70, flags: START };
+        assert_eq!(segments(h.points("m"), 0, 990), vec![vec![previous], vec![current]]);
+        assert_eq!(History::decode(&h.encode()).points("m"), &[previous, current]);
     }
 
     #[test]
@@ -463,6 +704,17 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_readings_keep_the_latest_reading_of_the_kept_connection() {
+        let mut h = History::default();
+        h.record("from", 100, 10, false, false, GAP);
+        h.record("kept", 100, 70, false, false, GAP);
+        h.record("kept", 100, 75, false, false, GAP);
+        assert!(h.merge_series("from", "kept", GAP));
+        assert_eq!(h.points("kept"), &[Point { t: 100, level: 75, flags: START }]);
+        assert_eq!(h.latest("kept").unwrap().level, 75);
+    }
+
+    #[test]
     fn flush_stores_the_latest_reading() {
         let mut h = History::default();
         h.record("m", 0, 50, false, false, GAP);
@@ -496,9 +748,8 @@ mod tests {
         h.record("logi:unit:ABC", 1_700_000_000, 85, false, false, GAP);
         h.record("logi:unit:ABC", 1_700_000_600, 84, true, false, GAP);
         h.record("steelseries:2269", 1_700_000_100, 99, true, true, GAP);
-        h.dirty = false;
         let b = h.encode();
-        assert_eq!(History::decode(&b), h);
+        assert_eq!(History::decode(&b).devices, h.devices);
         let cut = History::decode(&b[..b.len() - 3]);
         assert!(cut.points("logi:unit:ABC").len() == 2 && cut.points("steelseries:2269").is_empty());
         assert_eq!(History::decode(&[]), History::default());
@@ -546,6 +797,139 @@ mod tests {
         // No temporary file left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_history_is_reloaded_before_saving_new_readings() {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = std::env::temp_dir().join(format!("bh-history-locked-{}", std::process::id()));
+        let t = now_secs() - 300;
+        for background in [false, true] {
+            let path = directory.join(format!("{background}.bin"));
+            let mut original = History::default();
+            for key in ["mouse", "headset"] {
+                original.record(key, t, 80, false, false, GAP);
+            }
+            original.record("older-clock", t + 200, 80, false, false, GAP);
+            original.save_to(&path).unwrap();
+            let lock = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let mut history = History::load_from(&path, "Software\\BatteryHubTestUnused");
+            let mut writer = HistoryWriter::default();
+            history.record("mouse", t + 60, 79, false, false, GAP);
+            history.record("keyboard", t + 60, 55, false, false, GAP);
+            history.record("older-clock", t + 120, 70, false, false, GAP);
+            assert!(!writer.start(&mut history, path.clone(), || {}));
+            assert!(writer.save_now(&mut history, &path).is_err());
+            drop(lock);
+
+            if background {
+                writer.retry_load_after = None; // next eligible background retry
+                assert!(writer.start(&mut history, path.clone(), || {}));
+                writer.finish(&mut history).unwrap().unwrap();
+            } else {
+                writer.save_now(&mut history, &path).unwrap();
+            }
+            let saved = History::decode(&std::fs::read(path).unwrap());
+            assert_eq!(saved.points("mouse").iter().map(|p| p.level).collect::<Vec<_>>(), [80, 79]);
+            assert_eq!(saved.latest("headset").unwrap().level, 80);
+            assert_eq!(saved.latest("keyboard").unwrap().level, 55);
+            assert_eq!(saved.points("older-clock"), &[Point { t: t + 120, level: 70, flags: START }]);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn immediate_save_waits_for_the_old_snapshot_before_reset_and_exit() {
+        let dir = std::env::temp_dir().join(format!("bh-hist-order-{}", std::process::id()));
+        let path = dir.join("History.bin");
+        let mut history = History::default();
+        history.record("reset", 100, 80, false, false, GAP);
+        history.record("kept", 100, 60, false, false, GAP);
+        let mut writer = HistoryWriter::default();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let old_path = path.clone();
+        assert!(writer.start_write(
+            &history,
+            move |data| {
+                blocked.recv().unwrap();
+                write_atomic(&old_path, &data)
+            },
+            || {},
+        ));
+        assert!(history.is_dirty());
+        assert!(writer.finish_ready(&mut history).is_none());
+        assert!(history.remove("reset"));
+        assert!(!history.record("kept", 150, 60, false, false, GAP)); // pending at exit
+        assert!(!writer.start(&mut history, path.clone(), || {}));
+        let unblock = std::thread::spawn(move || release.send(()).unwrap());
+        writer.save_now(&mut history, &path).unwrap();
+        unblock.join().unwrap();
+        assert!(!history.is_dirty());
+        let reloaded = History::decode(&std::fs::read(&path).unwrap());
+        assert!(reloaded.points("reset").is_empty());
+        assert_eq!(reloaded.latest("kept").unwrap().t, 150);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_background_result_clears_only_the_saved_generation() {
+        let mut history = History::default();
+        let mut writer = HistoryWriter::default();
+        history.record("mouse", 100, 80, false, false, GAP);
+        assert!(writer.start_write(&history, |_| Ok(()), || {}));
+        history.record("mouse", 200, 79, false, false, GAP);
+        writer.finish(&mut history).unwrap().unwrap();
+        assert!(history.is_dirty());
+
+        assert!(writer.start_write(&history, |_| Err(std::io::Error::other("disk error")), || {}));
+        assert!(writer.finish(&mut history).unwrap().is_err());
+        assert!(history.is_dirty());
+        assert!(writer.start_write(&history, |_| Ok(()), || {}));
+        writer.finish(&mut history).unwrap().unwrap();
+        assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn clock_rollback_is_saved_after_an_older_background_snapshot() {
+        let dir = std::env::temp_dir().join(format!("bh-hist-rollback-{}", std::process::id()));
+        let path = dir.join("History.bin");
+        let mut history = History::default();
+        let mut writer = HistoryWriter::default();
+        history.record("mouse", 100, 80, false, false, GAP);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let old_path = path.clone();
+        assert!(writer.start_write(&history, move |data| {
+            blocked.recv().unwrap();
+            write_atomic(&old_path, &data)
+        }, || {}));
+
+        assert!(history.record("mouse", 90, 75, false, false, GAP));
+        release.send(()).unwrap();
+        writer.save_now(&mut history, &path).unwrap();
+
+        let reloaded = History::decode(&std::fs::read(&path).unwrap());
+        assert_eq!(reloaded.points("mouse"), &[Point { t: 90, level: 75, flags: START }]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn separating_brings_back_the_readings_from_before_the_join() {
+        let mut h = History::default();
+        h.record("bt", 1000, 80, false, false, 900);
+        h.record("usb", 1100, 40, false, false, 900);
+        for k in ["usb", "bt"] {
+            h.keep_before_join(k);
+        }
+        h.merge_series("bt", "usb", 900);
+        h.record("usb", 1200, 39, false, false, 900);
+        for k in ["bt", "usb"] {
+            h.back_to_before_join(k);
+        }
+        let levels = |k: &str| h.series(k).iter().map(|p| p.level).collect::<Vec<_>>();
+        assert_eq!((levels("bt"), levels("usb")), (vec![80], vec![40]));
+        assert_eq!(h.keys().count(), 2);
     }
 
     #[test]

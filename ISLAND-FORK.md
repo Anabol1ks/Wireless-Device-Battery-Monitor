@@ -5,7 +5,7 @@ Keep main aligned with upstream; island-topbar is the fork's integration branch.
 
 ## Top bar
 Right-click BatteryHub > Widget > Display location > Top bar - left/right.
-The new standalone, non-activating layered window uses the reserved primary-monitor work area, keeps the middle third free, and supports DPI-scaled edge margin and optional fullscreen hiding. If no suitable top band is available or the widget does not fit, it hides and exposes a recovery menu through the notification area. Existing taskbar and notification-area modes remain available. Top bar is primary-monitor only in this release. BH_TOPBAR_PREVIEW=left or right previews the mode for a single process if no explicit mode is stored.
+The new standalone, non-activating layered window uses the reserved primary-monitor work area, keeps the middle third free, and supports DPI-scaled edge margin and optional fullscreen hiding. If no suitable top band is available or the widget does not fit, it hides and exposes a recovery menu through the notification area. Existing taskbar and notification-area modes remain available. Upstream 2.9 system sensor widgets are available in taskbar mode; Island continues to show the device strip on the primary monitor. Top bar is primary-monitor only in this release. BH_TOPBAR_PREVIEW=left or right previews the mode for a single process if no explicit mode is stored.
 
 ## Releases and updates
 - Version 1.9.1 is the first fork build, based on upstream 1.9.

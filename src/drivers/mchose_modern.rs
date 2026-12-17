@@ -16,16 +16,33 @@
 //!
 //! With the mouse off the receiver answers with a short frame (LL = 1, FF): shown as disconnected.
 //! Only this read is sent; nothing is written to the mouse.
+//!
+//! A request restarts the mouse's sleep timer (the same as the BY keyboards, #954): with the mouse
+//! kept awake the display never turns off after Win+L. So while nobody has used the PC for
+//! USER_AWAY, a receiver that has answered is not asked, and its last level is shown dimmed.
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, hex4, sleep_ms};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 const VID: u16 = 0x3837;
-const RECEIVERS: [u16; 5] = [0x1014, 0x1018, 0x1016, 0x102C, 0x102D];
+/// 101C / 101D (V7 Pro): the same frame in battery-hub's table of M HUB's newer mice.
+const RECEIVERS: [u16; 7] = [0x1014, 0x1018, 0x1016, 0x102C, 0x102D, 0x101C, 0x101D];
 const CABLE: u16 = 0x4028;
 const REPORT: u8 = 0x4D;
 const CMD_INFO: u16 = 0x0900;
 const DATA: usize = 8;
+
+/// These receivers report dock charging through the existing device-info read.
+/// They stay plugged in when charging starts, so Windows sends no device-change event.
+pub fn is_receiver(vid: u16, pid: u16) -> bool {
+    vid == VID && RECEIVERS.contains(&pid)
+}
 
 fn xor(b: &[u8], from: usize, to: usize) -> u8 {
     b[from..=to].iter().fold(0, |a, &x| a ^ x)
@@ -38,7 +55,7 @@ pub fn request() -> [u8; 64] {
     r
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Info {
     /// Level, charging.
     Battery(i32, bool),
@@ -93,12 +110,113 @@ fn read(c: &HidColl) -> Option<Info> {
     None
 }
 
+/// A request restarts the mouse's sleep timer over (#954): while nobody has used the PC for this
+/// long, a receiver that has answered is not asked and its last level is shown dimmed.
+const USER_AWAY: Duration = Duration::from_secs(30);
+
+/// Time since the last keyboard or mouse input; zero when Windows doesn't say.
+fn idle() -> Duration {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if !GetLastInputInfo(&mut last).as_bool() {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(u64::from(GetTickCount().wrapping_sub(last.dwTime)))
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The last status shown for the receiver, kept while the user is away.
+    last: Option<DeviceStatus>,
+}
+
+static STATE: Mutex<Option<HashMap<u16, State>>> = Mutex::new(None);
+
+fn with<R>(pid: u16, f: impl FnOnce(&mut State) -> R) -> R {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(HashMap::new).entry(pid).or_default())
+}
+
+/// Some(status) to show without asking while the user is away; None when the receiver may be asked.
+fn left_alone(idle: Duration, last: Option<&DeviceStatus>) -> Option<DeviceStatus> {
+    let last = last.filter(|_| idle >= USER_AWAY)?;
+    Some(DeviceStatus { asleep: true, ..last.clone() })
+}
+
+/// K87 V3 keyboard receiver (#273): the same device-info read on FF80:0001, as the original C++
+/// BatteryHub does it (GPL-3.0, src/drivers/mchose_modern.cpp), at most every KEYBOARD_EVERY.
+const K87: u16 = 0x1015;
+const KEYBOARD_EVERY: Duration = Duration::from_secs(3 * 60);
+static K87_LAST: Mutex<Option<(Instant, Option<Info>)>> = Mutex::new(None);
+
+/// A keyboard reply: as decode(), but its data block is longer and starts `37 38 23 20`.
+pub fn decode_keyboard(r: &[u8]) -> Option<Info> {
+    let info = decode(r)?;
+    let len = r[3] as usize;
+    let keyboard = len >= 20 && r[DATA + 2..DATA + 4] == [0x23, 0x20];
+    (len == 1 || keyboard).then_some(info)
+}
+
+fn poll_k87(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, K87) {
+        return;
+    }
+    let mut colls = ctx.find(VID, K87, |c| c.page() == 0xFF80 && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
+    colls.retain(|c| !crate::drivers::mchose_qhw::reads(&hid::product_string(c)));
+    let Some(first) = colls.first() else { return };
+    let mut last = K87_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, info) = match &*last {
+        Some((at, info)) if at.elapsed() < KEYBOARD_EVERY => (*at, info.clone()),
+        _ => {
+            let info = colls.iter().find_map(|c| {
+                let d = HidDev::open(c)?;
+                d.ask(&request(), 1000, decode_keyboard)
+            });
+            let at = Instant::now();
+            *last = Some((at, info.clone()));
+            (at, info)
+        }
+    };
+    let name = hid::product_string(first);
+    let name = name.trim().trim_end_matches(" 2.4G");
+    let base = DeviceStatus {
+        key: format!("mchose:3837:{}", hex4(K87)),
+        name: if name.is_empty() { "MCHOSE K87 V3".into() } else { name.to_string() },
+        kind: DeviceKind::Keyboard,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((VID, K87)),
+        grace_sec: 1800,
+        ..Default::default()
+    };
+    let s = match info {
+        Some(Info::Battery(percent, charging)) => DeviceStatus { percent, charging, measured_at: crate::device::measurement_time(at), ..base },
+        _ => DeviceStatus { asleep: true, ..base },
+    };
+    ctx.add(s, VID, K87);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_k87(ctx);
     for pid in RECEIVERS.into_iter().chain([CABLE]) {
+        if !ctx.colls.iter().any(|c| c.vid == VID && c.pid == pid) {
+            with(pid, |s| *s = State::default()); // unplugged: start over
+            continue;
+        }
         if ctx.is_claimed(VID, pid) {
             continue;
         }
         let colls = ctx.find(VID, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
+        if colls.is_empty() {
+            continue;
+        }
+        // Only the wireless receivers sleep; a cable is asked as before.
+        if pid != CABLE
+            && let Some(s) = with(pid, |st| left_alone(idle(), st.last.as_ref()))
+        {
+            ctx.add(s, VID, pid);
+            continue;
+        }
         let Some((c, info)) = colls.iter().find_map(|c| read(c).map(|i| (c, i))) else { continue };
         let name = hid::product_string(c);
         let name = name.trim();
@@ -116,6 +234,9 @@ pub fn poll(ctx: &mut PollContext) {
             Info::Battery(level, charging) => DeviceStatus { percent: level, charging: charging || cable, ..base },
             Info::NotLinked => DeviceStatus { connected: false, ..base },
         };
+        if !cable {
+            with(pid, |st| st.last = Some(s.clone()));
+        }
         ctx.add(s, VID, pid);
     }
 }
@@ -140,6 +261,15 @@ mod tests {
         d[11] = charging;
         d[12] = level;
         reply(&d)
+    }
+
+    #[test]
+    fn a_receiver_is_left_alone_while_the_user_is_away() {
+        let last = DeviceStatus { percent: 60, ..Default::default() };
+        assert!(left_alone(Duration::from_secs(1), Some(&last)).is_none()); // in use: asked
+        assert!(left_alone(USER_AWAY, None).is_none()); // never read: asked
+        let shown = left_alone(USER_AWAY, Some(&last)).unwrap();
+        assert_eq!((shown.percent, shown.asleep), (60, true));
     }
 
     #[test]

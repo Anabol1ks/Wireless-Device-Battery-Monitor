@@ -18,7 +18,10 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
 
 const VID: u16 = 0x1915;
-const PID: u16 = 0x2346;
+/// The RAWM HS Receiver first, then the other receivers of RAWM HUB's device table, which the
+/// original C++ BatteryHub treats alike (GPL-3.0, src/drivers/rawm.cpp; #550). Only 2346 was tried
+/// with this program.
+const RECEIVERS: [u16; 9] = [0x2346, 0x232A, 0x232B, 0x2335, 0x2336, 0x233B, 0x233C, 0x2347, 0x234B];
 const REPLY_MS: u64 = 1500;
 
 /// Output reports, report ID 0 first.
@@ -90,17 +93,23 @@ fn read(c: &HidColl) -> Option<(i32, bool, Option<String>)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
+    for pid in RECEIVERS {
+        poll_receiver(ctx, pid);
+    }
+}
+
+fn poll_receiver(ctx: &mut PollContext, pid: u16) {
+    if ctx.is_claimed(VID, pid) {
         return;
     }
-    let colls = ctx.find(VID, PID, |c| c.page() == 0xFF00 && c.out_len() >= 65 && c.in_len() >= 65);
+    let colls = ctx.find(VID, pid, |c| c.page() == 0xFF00 && c.out_len() >= 65 && c.in_len() >= 65);
     let Some(first) = colls.first() else { return };
     let base = DeviceStatus {
-        key: "rawm:2346".into(),
+        key: format!("rawm:{pid:04x}"),
         name: "RAWM mouse".into(),
         kind: DeviceKind::Mouse,
         via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID)),
+        hw: Some((VID, pid)),
         grace_sec: 1800,
         ..Default::default()
     };
@@ -113,7 +122,7 @@ pub fn poll(ctx: &mut PollContext) {
         },
         None => DeviceStatus { connected: false, ..base },
     };
-    ctx.add(s, VID, PID);
+    ctx.add(s, VID, pid);
 }
 
 #[cfg(test)]

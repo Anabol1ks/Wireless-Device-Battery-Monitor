@@ -2,11 +2,18 @@
 //! The battery is part of the regular input report:
 //!   DualShock 4: USB report 01 byte 30, Bluetooth report 11 byte 32: bits 0-3 level, bit 4 cable
 //!   DualSense:   USB report 01 byte 53, Bluetooth report 31 byte 54: bits 0-3 level (0-10), bits 4-7 state
-//! Over Bluetooth both send a reduced report until a feature report (05, calibration) is read.
+//! Over Bluetooth both send a reduced report, without a battery, until a feature report (05,
+//! calibration) is read. The pad then stays in full reports until it is turned off, and games that
+//! read it through DirectInput stop seeing its input (#906; SDL warns of the same). So that report is
+//! only read when the user turns it on (BT_FULL_VALUE). Otherwise BatteryHub just listens: it has the
+//! level when Steam or a game has switched the pad, and shows "?" when not.
 //! Layout reference: Linux drivers/hid/hid-playstation.c.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 use crate::util::{Deadline, clamp100, fnv1a, hex4};
+
+/// Settings value (DWORD): 1 = ask a Bluetooth pad for its full reports.
+pub const BT_FULL_VALUE: &str = "PlayStationBluetooth";
 
 fn is_ds4(pid: u16) -> bool {
     matches!(pid, 0x05C4 | 0x09CC | 0x0BA0)
@@ -21,7 +28,9 @@ enum Report {
     Battery(i32, bool),
     /// The DS4 wireless adapter answered without a controller paired to it.
     NoController,
-    /// Not a report that carries the battery (or the reduced Bluetooth report).
+    /// The reduced Bluetooth report: the pad is there, its level is not.
+    Reduced,
+    /// Not a report that carries the battery.
     Other,
 }
 
@@ -31,6 +40,7 @@ fn decode_report(pid: u16, bt: bool, r: &[u8]) -> Report {
     let (usb_at, bt_id, bt_at) = if is_ds4(pid) { (30, 0x11, 32) } else { (53, 0x31, 54) };
     let at = match r.first() {
         Some(0x01) if !bt => usb_at,
+        Some(0x01) => return Report::Reduced,
         Some(id) if *id == bt_id => bt_at,
         _ => return Report::Other,
     };
@@ -41,6 +51,11 @@ fn decode_report(pid: u16, bt: bool, r: &[u8]) -> Report {
             return Report::NoController;
         }
         let cable = b & 0x10 != 0;
+        // A real DS4 on USB is powered by that cable, so its cable bit is set. Pads that only act as a
+        // DS4 over their own dongle leave the byte at 0, which read as a constant 5 %: unknown.
+        if !bt && pid != 0x0BA0 && !cable {
+            return Report::Battery(-1, false);
+        }
         let pct = if cable { if level >= 11 { 100 } else { clamp100(level * 10) } } else { clamp100(level * 10 + 5) };
         Report::Battery(pct, cable && level < 11)
     } else {
@@ -52,15 +67,16 @@ fn decode_report(pid: u16, bt: bool, r: &[u8]) -> Report {
 }
 
 pub fn poll(ctx: &mut PollContext) {
+    let full_reports = crate::util::reg_get_dword(crate::install::TASKBAR.settings_key, BT_FULL_VALUE) == Some(1);
     let colls: Vec<_> =
         ctx.colls.iter().filter(|c| c.vid == 0x054C && (is_ds4(c.pid) || is_dualsense(c.pid)) && c.page() == 0x01 && c.usage() == 0x05).cloned().collect();
     for c in colls {
         let Some(d) = HidDev::open(&c) else { continue };
         let bt = c.in_len() > 64;
-        if bt {
+        if bt && full_reports {
             let _ = d.get_feature(0x05); // switches the controller to full reports
         }
-        let (mut pct, mut charging, mut found) = (-1, false, false);
+        let (mut pct, mut charging, mut found, mut reduced) = (-1, false, false, false);
         let end = Deadline::in_ms(500);
         while !found && !end.passed() {
             let Some(r) = d.read(100).filter(|r| r.len() >= 10) else { continue };
@@ -69,10 +85,16 @@ pub fn poll(ctx: &mut PollContext) {
                     (pct, charging, found) = (p, ch, true);
                 }
                 Report::NoController => break, // wireless adapter without a controller
+                Report::Reduced => {
+                    reduced = true;
+                    if !full_reports {
+                        break; // no level will come
+                    }
+                }
                 Report::Other => {}
             }
         }
-        if !found {
+        if !found && (full_reports || !reduced) {
             continue;
         }
         let s = DeviceStatus {
@@ -101,7 +123,7 @@ pub fn poll(ctx: &mut PollContext) {
             hw: Some((c.vid, c.pid)),
             ..Default::default()
         };
-        ctx.out.push(s);
+        ctx.push(s);
         ctx.claim(c.vid, c.pid);
     }
 }
@@ -126,7 +148,8 @@ mod tests {
         // State 2: fully charged.
         assert_eq!(decode_report(0x0CE6, false, &report(0x01, 64, 53, 0x2A)), Report::Battery(100, true));
         // The reduced Bluetooth report 01 carries no battery.
-        assert_eq!(decode_report(0x0CE6, true, &report(0x01, 10, 5, 0x06)), Report::Other);
+        assert_eq!(decode_report(0x0CE6, true, &report(0x01, 10, 5, 0x06)), Report::Reduced);
+        assert_eq!(decode_report(0x09CC, true, &report(0x01, 10, 5, 0x06)), Report::Reduced);
     }
 
     #[test]

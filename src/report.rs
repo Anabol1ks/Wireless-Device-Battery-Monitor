@@ -15,11 +15,20 @@ use windows::Win32::Devices::Properties::{
 
 use crate::drivers::sdi::{CLASS_OF_DEVICE, DevNode, DevSet};
 use crate::hid::{self, HidColl};
+use crate::i18n::{n_, tr};
 
 pub const REPO: &str = "ferloom/Wireless-Device-Battery-Monitor";
 
 /// Types the user can choose (sent in English).
 pub const TYPES: [&str; 5] = ["mouse", "keyboard", "headset", "controller", "other"];
+/// How `TYPES` are shown, translated.
+pub const TYPE_LABELS: [&str; TYPES.len()] = [n_("Mouse"), n_("Keyboard"), n_("Headset"), n_("Controller"), n_("Other")];
+
+/// A fixed phrase of the request: in the user's language and, for whoever reads it, in English.
+fn both(english: &'static str) -> String {
+    let own = tr(english);
+    if own == english { own } else { format!("{own} / {english}") }
+}
 
 /// One physical device the user can pick.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -179,7 +188,7 @@ pub fn scan() -> Vec<Candidate> {
     }
     for d in &mut out {
         if d.name.is_empty() {
-            d.name = "Unknown device".into();
+            d.name = tr("Unknown device");
         }
     }
     sort(&mut out);
@@ -257,15 +266,15 @@ pub struct Request {
 
 /// Short technical summary of the picked device (or of none).
 pub fn tech_summary(c: Option<&Candidate>) -> Vec<String> {
-    let Some(c) = c else { return vec!["Device not in the app's list.".into()] };
+    let Some(c) = c else { return vec![both(n_("Device not in the app's list."))] };
     let mut out = Vec::new();
     if c.bluetooth {
-        out.push("Bluetooth device, no vendor / product id from Windows.".into());
+        out.push(both(n_("Bluetooth device, no vendor / product id from Windows.")));
         return out;
     }
     out.push(format!("IDs: `{}`", c.ids()));
     if c.hid.is_empty() {
-        out.push("HID: none".into());
+        out.push(both(n_("HID: none")));
     } else {
         let shown: Vec<String> = c.hid.iter().take(16).map(|h| format!("`{h}`")).collect();
         let more = if c.hid.len() > 16 { format!(" (+{} more)", c.hid.len() - 16) } else { String::new() };
@@ -287,19 +296,23 @@ pub fn issue_title(r: &Request, c: Option<&Candidate>) -> String {
 
 /// Body of the GitHub issue (Markdown, \n line ends).
 pub fn issue_body(r: &Request, c: Option<&Candidate>, windows_build: &str, app_version: &str) -> String {
-    let mut s = format!("### Device\n{}\n\n### Type\n{}\n\n", r.model, r.kind);
+    let kind = match TYPES.iter().position(|t| *t == r.kind).map(|i| (tr(TYPE_LABELS[i]), TYPE_LABELS[i])) {
+        Some((own, english)) if own != english => format!("{own} / {}", r.kind),
+        _ => r.kind.clone(),
+    };
+    let mut s = format!("### {}\n{}\n\n### {}\n{kind}\n\n", both(n_("Device")), r.model, both(n_("Type")));
     if !r.name.trim().is_empty() {
-        s += &format!("### Requested by\n{}\n\n", r.name.trim());
+        s += &format!("### {}\n{}\n\n", both(n_("Requested by")), r.name.trim());
     }
     if !r.notes.trim().is_empty() {
-        s += &format!("### Notes\n{}\n\n", r.notes.trim());
+        s += &format!("### {}\n{}\n\n", both(n_("Notes")), r.notes.trim());
     }
-    s += "### Technical summary\n";
+    s += &format!("### {}\n", both(n_("Technical summary")));
     for line in tech_summary(c) {
         s += &format!("- {line}\n");
     }
     s += &format!("- Windows build {windows_build}, BatteryHub {app_version}\n\n");
-    s += "_Sent from the BatteryHub app (Request support for a device)._\n";
+    s += &format!("_{}_\n", both(n_("Sent from the BatteryHub app (Request support for a device).")));
     s
 }
 
@@ -340,7 +353,7 @@ pub fn issue_url(title: &str, body: &str) -> String {
 
 /// Everything the scan found, for "Copy full report".
 pub fn full_report(list: &[Candidate], picked: Option<&Candidate>, title: &str, body: &str) -> String {
-    let mut s = format!("{title}\n\n{body}\n---\nAll devices BatteryHub sees:\n");
+    let mut s = format!("{title}\n\n{body}\n---\n{}\n", both(n_("All devices BatteryHub sees:")));
     for c in list {
         let mark = if picked == Some(c) { "> " } else { "  " };
         s += &format!("{mark}{}\n", c.label());

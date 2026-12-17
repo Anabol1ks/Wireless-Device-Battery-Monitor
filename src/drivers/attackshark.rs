@@ -30,6 +30,8 @@
 //! Model bytes on FA60, from the original's model table (misc_mice.cpp): 55 X11, 4E X3 Max, E5 V3
 //! Pro, 24 V6, and 10 for the X6 / R1, which reports its level in tens (0..10: `03 10 40 01 09` is
 //! 90 %, issue #8). 47 is the IO Nova SE on its dongle (`03 47 40 01 64`, USB capture in #172).
+//! The DELL MS420DS (USB product string "MS420DS") also uses 1D57:FA60 with model byte 00 and
+//! reports its level in tens (0..10: `03 00 40 01 0A` is 100 %).
 //!
 //! On its USB cable the IO Nova SE is 1D57:2015 and sends the same frames itself, on interface 2
 //! (the same 000A:0000 collection, report 03) every 2 s: `03 47 40 03 64` while charging (USB
@@ -49,11 +51,30 @@ const ON_POWER: u8 = 0x02;
 const CHARGING: u8 = 0x03;
 /// Attack Shark X6 / R1: the level byte counts in tens (0..10).
 const TENS_MODEL: u8 = 0x10;
+/// ARDOR GAMING Fury V2: its frames carry model byte 00.
+const FURY_MODEL: u8 = 0x00;
+/// No frame heard, so no model byte.
+const NO_MODEL: u8 = 0xFF;
 /// Frames come about every 2 s; two matching ones are needed.
 const WAIT_MS: u64 = 5500;
 
 /// Decodes one input report (report ID included): Some((level, state)).
 pub fn decode(r: &[u8]) -> Option<(i32, u8)> {
+    // ARDOR GAMING Fury V2: `03 00 40 T3 NN`, T = quarter tier 1 / 3 / 7 / F, NN not the level
+    // (captures in github.com/fuyue521/Wireless-Device-Battery-Monitor-CN, docs/ardor_fury_v2.md).
+    // Another unit sends F7 at 100 % (Discord report, 03 00 40 F7 0A), so the low half may be 7.
+    // The low half is not part of the tier and may differ after charging (#792), so any is taken; a
+    // state byte (01..03) never reaches 10.
+    if let &[0x03, FURY_MODEL, 0x40, tier @ 0x10..=0xFF, _, ..] = r {
+        let percent = match tier >> 4 {
+            0x1 => 25,
+            0x3 => 50,
+            0x7 => 75,
+            0xF => 100,
+            _ => return None,
+        };
+        return Some((percent, ON_BATTERY));
+    }
     if r.len() < 5 || r[0] != 0x03 || (r[2] != 0x40 && r[2] != 0x41) || r[4] > 100 {
         return None;
     }
@@ -68,18 +89,40 @@ pub fn model_name(pid: u16, model: u8) -> &'static str {
         (RECEIVER_8K, 0x74) => "Inphic IN10 MAX",
         (RECEIVER_8K, _) => "Wireless mouse",
         (_, 0x55) => "Attack Shark X11",
+        // BatteryTray's Xenta table, as the original C++ BatteryHub 1.1.3 lists them.
+        (_, 0x07) => "Attack Shark X11 SE",
+        (_, 0xBE) => "Attack Shark X11 Pro",
+        (_, 0x02) => "Attack Shark X8 SE",
+        (_, 0x06) => "Attack Shark X8 Plus",
+        (_, 0x08) => "Attack Shark X8 Pro",
         (_, 0x4E) => "Attack Shark X3 Max",
         (_, 0xE5) => "Attack Shark V3 Pro",
         (_, 0x24) => "Attack Shark V6",
         (_, TENS_MODEL) => "Attack Shark X6 / R1",
         (_, 0x47) => "IO Nova SE",
+        (_, FURY_MODEL) => "ARDOR GAMING Fury V2",
         _ => "Attack Shark mouse",
     }
 }
 
-/// The level in percent for a frame's level byte: the X6 / R1 on FA60 counts in tens.
+/// Whether the receiver's USB product string identifies the DELL MS420DS mouse.
+fn is_ms420ds(product: &str) -> bool {
+    product.trim().eq_ignore_ascii_case("MS420DS")
+}
+
+/// Display name for a receiver, frame model byte, and USB product string.
+pub fn display_name(pid: u16, model: u8, product: &str) -> &'static str {
+    if pid == RECEIVER && is_ms420ds(product) { "DELL MS420DS" } else { model_name(pid, model) }
+}
+
+/// The level in percent for a frame's level byte: the X6 / R1 and DELL MS420DS on FA60 count in tens.
 pub fn percent(pid: u16, model: u8, level: i32) -> i32 {
-    if pid == RECEIVER && model == TENS_MODEL && level <= 10 { level * 10 } else { level }
+    percent_for(pid, model, "", level)
+}
+
+pub fn percent_for(pid: u16, model: u8, product: &str, level: i32) -> i32 {
+    let tens = pid == RECEIVER && (model == TENS_MODEL || is_ms420ds(product));
+    if tens && level <= 10 { level * 10 } else { level }
 }
 
 /// Picks the reading from the frames seen during one poll: the first one confirmed by an equal
@@ -94,10 +137,10 @@ pub fn pick(frames: &[(i32, u8)]) -> Option<(i32, u8)> {
     }
 }
 
-fn base(pid: u16, model: Option<u8>) -> DeviceStatus {
+fn base(pid: u16, model: Option<u8>, product: &str) -> DeviceStatus {
     DeviceStatus {
         key: format!("attackshark:{}", hex4(pid)),
-        name: model_name(pid, model.unwrap_or(0)).into(),
+        name: display_name(pid, model.unwrap_or(NO_MODEL), product).into(),
         kind: DeviceKind::Mouse,
         via: if pid == CABLE_NOVA { "USB cable" } else { "2.4 GHz receiver" }.into(),
         hw: Some((VID, pid)),
@@ -138,21 +181,23 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         }
         colls.sort_by_key(|c| c.page() != 0x000A); // the status collection first
+        let mut product = crate::hid::product_string(&colls[0]);
         let mut found = None;
         for c in &colls {
             let Some(d) = HidDev::open_read_only(c) else { continue };
             found = read_frames(&d);
             if found.is_some() {
+                product = crate::hid::product_string(c);
                 break;
             }
         }
         let s = match found {
             // KP 8K receiver: state 02 is "fully charged", shown as 100 %.
             Some(((_, ON_POWER), model)) if pid == RECEIVER_8K => {
-                DeviceStatus { percent: 100, full: true, charging: true, detail: "fully charged".into(), ..base(pid, Some(model)) }
+                DeviceStatus { percent: 100, full: true, charging: true, detail: "fully charged".into(), ..base(pid, Some(model), &product) }
             }
             Some(((level, state), model)) => DeviceStatus {
-                percent: percent(pid, model, level),
+                percent: percent_for(pid, model, &product, level),
                 charging: state == CHARGING,
                 detail: match state {
                     ON_BATTERY => String::new(),
@@ -160,11 +205,11 @@ pub fn poll(ctx: &mut PollContext) {
                     CHARGING => "charging".into(),
                     other => format!("state {other:02X}"),
                 },
-                ..base(pid, Some(model))
+                ..base(pid, Some(model), &product)
             },
             // A cable with no frames is not a mouse that is off: leave it out.
             None if pid == CABLE_NOVA => continue,
-            None => DeviceStatus { connected: false, ..base(pid, None) },
+            None => DeviceStatus { connected: false, ..base(pid, None, &product) },
         };
         ctx.add(s, vid, pid);
     }
@@ -198,6 +243,36 @@ mod tests {
     }
 
     #[test]
+    fn fury_v2_tiers() {
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x33, 0x07]), Some((50, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x73, 0x08]), Some((75, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x13, 0x01]).map(|f| f.0), Some(25));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF3, 0x0A]).map(|f| f.0), Some(100));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF7, 0x0A]), Some((100, ON_BATTERY)));
+        // Another low half is still a tier, never NN as the level; an unknown tier is no reading.
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF1, 0x0A]), Some((100, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x53, 0x0A]), None);
+        // Another model, or an ordinary charging frame, is read as before.
+        assert_eq!(decode(&[0x03, 0x55, 0x40, 0x33, 0x07]), Some((7, 0x33)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x03, 0x32]), Some((50, CHARGING)));
+        assert_eq!(model_name(RECEIVER, FURY_MODEL), "ARDOR GAMING Fury V2");
+        assert_eq!(base(RECEIVER, None, "").name, "Attack Shark mouse");
+    }
+
+    #[test]
+    fn dell_ms420ds_counts_in_tens() {
+        let (level, state) = decode(&[0x03, 0x00, 0x40, 0x01, 0x0A]).unwrap();
+        assert_eq!(state, ON_BATTERY);
+        assert_eq!(percent_for(RECEIVER, 0x00, "MS420DS", level), 100);
+        assert_eq!(percent_for(RECEIVER, 0x00, "MS420DS", 9), 90);
+        assert_eq!(percent_for(RECEIVER, 0x00, "MS420DS", 1), 10);
+        assert_eq!(percent_for(RECEIVER, 0x00, "", level), 10);
+        assert_eq!(display_name(RECEIVER, 0x00, "MS420DS"), "DELL MS420DS");
+        assert_eq!(base(RECEIVER, None, "MS420DS").name, "DELL MS420DS");
+        assert_eq!(display_name(RECEIVER, 0x00, ""), "ARDOR GAMING Fury V2");
+    }
+
+    #[test]
     fn x6_counts_in_tens() {
         // Issue #8: an X6 at 100 % sends 03 10 40 01 09 (the top tier).
         let (level, _) = decode(&[0x03, 0x10, 0x40, 0x01, 0x09]).unwrap();
@@ -215,7 +290,7 @@ mod tests {
         assert_eq!(decode(&[0x03, 0x47, 0x40, 0x03, 0x64]), Some((100, CHARGING)));
         assert_eq!(model_name(CABLE_NOVA, 0x47), "IO Nova SE");
         assert_eq!(percent(CABLE_NOVA, 0x47, 100), 100);
-        assert_eq!(base(CABLE_NOVA, Some(0x47)).via, "USB cable");
+        assert_eq!(base(CABLE_NOVA, Some(0x47), "").via, "USB cable");
     }
 
     #[test]

@@ -1,9 +1,34 @@
 //! Device model and the driver chain (port of devices.h / devices.cpp / drivers.h).
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::drivers;
 use crate::hid::{self, HidColl};
 use crate::i18n::n_;
+
+/// Display unit. Sensor readings and their history are kept in Celsius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TemperatureUnit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+impl TemperatureUnit {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Celsius => "°C",
+            Self::Fahrenheit => "°F",
+        }
+    }
+
+    pub fn display(self, celsius: f64) -> String {
+        let value = match self {
+            Self::Celsius => celsius,
+            Self::Fahrenheit => celsius * 9.0 / 5.0 + 32.0,
+        };
+        format!("{} {}", value.round() as i64, self.symbol())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DeviceKind {
@@ -17,6 +42,14 @@ pub enum DeviceKind {
     Microphone,
     /// In-ear headphones (a left and a right bud).
     Earbuds,
+    /// A speaker (e.g. a portable Bluetooth box). Append new kinds: this is serialised by number.
+    Speaker,
+    /// The system sensors of sysmon.rs (CPU, GPU, RAM): not battery devices.
+    Cpu,
+    Gpu,
+    Memory,
+    /// Download and upload speed (sysmon.rs).
+    Network,
 }
 
 impl DeviceKind {
@@ -25,11 +58,14 @@ impl DeviceKind {
         match self {
             DeviceKind::Mouse => '\u{E962}',
             DeviceKind::Headset | DeviceKind::Earbuds => '\u{E7F6}',
+            DeviceKind::Speaker => '\u{E7F5}',
             DeviceKind::Keyboard => '\u{E765}',
             DeviceKind::Gamepad => '\u{E7FC}',
             DeviceKind::Phone => '\u{E8EA}',
             DeviceKind::Microphone => '\u{E720}',
             DeviceKind::Other => '\u{E83F}',
+            // Not used: device_icon draws these kinds' names as text instead.
+            DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory | DeviceKind::Network => '\u{E83F}',
         }
     }
 
@@ -47,6 +83,11 @@ impl DeviceKind {
             DeviceKind::Phone => n_("Phone"),
             DeviceKind::Microphone => n_("Microphone"),
             DeviceKind::Earbuds => n_("Earbuds"),
+            DeviceKind::Speaker => n_("Speaker"),
+            DeviceKind::Cpu => n_("CPU"),
+            DeviceKind::Gpu => n_("GPU"),
+            DeviceKind::Memory => n_("RAM"),
+            DeviceKind::Network => n_("Network"),
             DeviceKind::Other => n_("Device"),
         }
     }
@@ -93,6 +134,34 @@ impl Buds {
     }
 }
 
+/// Identity of a receiver handled by a driver that supports multiple units of one product.
+#[derive(Clone, Debug)]
+pub struct HidReceiver {
+    id: String,
+    pub legacy_key: &'static str,
+    /// Whether the enumeration found just this receiver, even if other receivers would not reply.
+    pub only_receiver: bool,
+}
+
+/// The DPI chips of a mouse: Razer's on-board stages (five); for Logitech a few preset values and the
+/// one in use (token 0). Razer's stages: and which one is in use. The stage's
+/// token is what the mouse identifies the stage by, so a stage can be switched by writing the
+/// table back with another token active.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DpiState {
+    /// Index into `stages` of the stage the mouse is on.
+    pub active: usize,
+    /// (stage token, DPI). DPI is the X value; the Y value is written the same.
+    pub stages: Vec<(u8, u16)>,
+}
+
+impl DpiState {
+    /// DPI of the active stage.
+    pub fn value(&self) -> Option<u16> {
+        self.stages.get(self.active).map(|s| s.1)
+    }
+}
+
 /// One battery-powered device, as seen during a single poll.
 #[derive(Clone, Debug)]
 pub struct DeviceStatus {
@@ -104,6 +173,10 @@ pub struct DeviceStatus {
     pub kind: DeviceKind,
     /// 0..=100, or -1 when unknown right now.
     pub percent: i32,
+    /// Unix time of the last battery reading, when its source supplied a known measurement time.
+    pub measured_at: Option<u64>,
+    /// The visible level is cached while waiting for another passive report.
+    pub awaiting_report: bool,
     /// Extra breakdown, e.g. "L 80%, R 75%, case 40%".
     pub detail: String,
     /// Earbuds that report each bud: their levels (`percent` is the lower one in use).
@@ -113,19 +186,30 @@ pub struct DeviceStatus {
     /// Level of the spare battery in the device's charging dock; None = no dock, or it is empty.
     pub dock_percent: Option<i32>,
     pub charging: bool,
+    /// A voltage trend suggests charging, without a confirmed power state.
+    pub charging_estimated: bool,
     /// On power and fully charged.
     pub full: bool,
     pub asleep: bool,
     /// false: receiver present, device switched off.
     pub connected: bool,
     pub millivolts: i32,
+    /// The temperature in °C for a temperature sensor.
+    pub temp: Option<i32>,
     /// Keep showing the last value this long if the device stops answering.
     pub grace_sec: u32,
+    /// A silent poll keeps the last reading and allows a quick retry instead of inferring sleep.
+    pub retry_on_silent_read: bool,
     pub vid: u16,
     /// The USB / HID product (vid, pid) the device is read through - its receiver, cable or BT HID
     /// link - or None when it is not read over HID (Bluetooth properties, BLE broadcasts, XInput).
     /// When that hardware is gone, the device is gone too (not "asleep").
     pub hw: Option<(u16, u16)>,
+    pub receiver: Option<HidReceiver>,
+    /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
+    pub xinput_product: Option<(u16, u16)>,
+    /// DPI stages read from the device (Razer mice), when it reports them.
+    pub dpi: Option<DpiState>,
 }
 
 impl Default for DeviceStatus {
@@ -136,27 +220,57 @@ impl Default for DeviceStatus {
             via: String::new(),
             kind: DeviceKind::Other,
             percent: -1,
+            measured_at: None,
+            awaiting_report: false,
             detail: String::new(),
             buds: None,
             level_text: String::new(),
             dock_percent: None,
             charging: false,
+            charging_estimated: false,
             full: false,
             asleep: false,
             connected: true,
             millivolts: 0,
+            temp: None,
             grace_sec: 0,
+            retry_on_silent_read: false,
             vid: 0,
             hw: None,
+            receiver: None,
+            xinput_product: None,
+            dpi: None,
         }
     }
 }
 
+pub const AWAITING_REPORT_LABEL: &str = n_("Battery reading not updated");
+
 impl DeviceStatus {
+    pub fn has_live_state(&self) -> bool {
+        self.connected && !self.asleep && !self.awaiting_report
+    }
+
+    pub(crate) fn stamp_measurement(&mut self) {
+        if self.has_live_state() && (0..=100).contains(&self.percent) {
+            self.measured_at.get_or_insert_with(crate::history::now_secs);
+        }
+    }
+
+    pub fn vibration_product(&self) -> Option<(u16, u16)> {
+        if self.kind != DeviceKind::Gamepad {
+            return None;
+        }
+        self.xinput_product.or(self.hw).filter(|&(vid, pid)| vid != 0 && pid != 0)
+    }
+
     /// Short status text, e.g. "93%", "45% ⚡", "Full ✓", "?".
     pub fn status_text(&self) -> String {
         if !self.connected {
             return crate::i18n::tr("disconnected");
+        }
+        if self.awaiting_report {
+            return format!("{} ({})", self.level(), crate::i18n::tr(AWAITING_REPORT_LABEL));
         }
         let mut t = if self.percent >= 0 {
             format!("{}%", self.percent)
@@ -165,9 +279,9 @@ impl DeviceStatus {
         } else {
             "?".into()
         };
-        if self.is_full() {
+        if self.shows_full() {
             t.push_str(" ✓");
-        } else if self.charging {
+        } else if self.charging || self.is_charging_estimated() {
             t.push_str(" ⚡");
         }
         if self.asleep {
@@ -178,17 +292,44 @@ impl DeviceStatus {
 
     /// On power and fully charged: reported as full, or charging at 100%.
     pub fn is_full(&self) -> bool {
-        self.connected && (self.full || (self.charging && self.percent >= 100))
+        self.connected && !self.awaiting_report && (self.full || (self.charging && self.percent >= 100))
     }
 
     /// Charging (on power, not yet full).
     pub fn is_charging(&self) -> bool {
-        self.connected && self.charging && !self.is_full()
+        self.connected && !self.awaiting_report && self.charging && !self.is_full()
     }
 
-    /// Level text: "32%", a coarse level ("Low"), or "?".
+    pub fn is_charging_estimated(&self) -> bool {
+        self.charging_estimated && self.has_live_state() && !self.charging && !self.full
+    }
+
+    /// Use the same battery indicator for inferred and reported charging.
+    pub fn shows_charging(&self) -> bool {
+        self.is_charging() || (self.is_charging_estimated() && self.percent < 100)
+    }
+
+    pub fn shows_full(&self) -> bool {
+        self.is_full() || (self.is_charging_estimated() && self.percent >= 100)
+    }
+
+    /// A system sensor of sysmon.rs (CPU, GPU, RAM): its percent is the load, not a battery
+    /// level, so it takes no battery history, warnings or figures.
+    pub fn is_system(&self) -> bool {
+        matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory | DeviceKind::Network)
+    }
+
+    /// Reading text in the default unit.
     pub fn level(&self) -> String {
-        if self.percent >= 0 {
+        self.level_in(TemperatureUnit::default())
+    }
+
+    /// Reading text, such as "32%", "32% 51 °C", "Low", or "?".
+    pub fn level_in(&self, units: TemperatureUnit) -> String {
+        if let Some(celsius) = self.temp {
+            let temperature = units.display(f64::from(celsius));
+            if self.percent >= 0 { format!("{}% {temperature}", self.percent) } else { temperature }
+        } else if self.percent >= 0 {
             format!("{}%", self.percent)
         } else if !self.level_text.is_empty() {
             self.level_text.clone()
@@ -206,12 +347,14 @@ impl DeviceStatus {
     pub fn charge_text(&self) -> String {
         let state = if !self.connected {
             n_("disconnected")
-        } else if self.is_full() {
-            n_("fully charged")
-        } else if self.charging {
-            n_("charging")
+        } else if self.awaiting_report {
+            AWAITING_REPORT_LABEL
         } else if self.asleep {
             n_("asleep, last known level")
+        } else if self.shows_full() {
+            n_("fully charged")
+        } else if self.charging || self.is_charging_estimated() {
+            n_("charging")
         } else {
             n_("on battery")
         };
@@ -219,6 +362,10 @@ impl DeviceStatus {
         format!("{}, {}", level, crate::i18n::tr(state))
     }
 }
+
+/// Detail texts of the Phone Link reading (drivers/bluetooth/phone_link.rs).
+pub const PHONE_LINK_TEXTS: [&str; 3] =
+    [n_("Phone Link"), n_("Phone Link: waiting for sync"), n_("Phone Link: reading from {minutes} min ago")];
 
 /// Connection names drivers use, translated where they are shown.
 pub const CONNECTIONS: [&str; 10] = [
@@ -256,8 +403,13 @@ impl PollContext {
         if s.vid == 0 {
             s.vid = vid;
         }
-        self.out.push(s);
+        self.push(s);
         self.claim(vid, pid);
+    }
+    /// Adds a live driver reading without claiming a USB product (e.g. a Bluetooth HID device).
+    pub(crate) fn push(&mut self, mut s: DeviceStatus) {
+        s.stamp_measurement();
+        self.out.push(s);
     }
     /// Distinct (vid, pid) pairs of one vendor that are not claimed yet.
     pub fn products(&self, vid: u16) -> Vec<(u16, u16)> {
@@ -268,6 +420,64 @@ impl PollContext {
     pub fn find(&self, vid: u16, pid: u16, pred: impl Fn(&HidColl) -> bool) -> Vec<HidColl> {
         self.colls.iter().filter(|c| c.vid == vid && c.pid == pid && pred(c)).cloned().collect()
     }
+
+    /// Reads one status per physical receiver before claiming the product from fallback drivers.
+    pub(crate) fn poll_receivers(
+        &mut self,
+        vid: u16,
+        pid: u16,
+        legacy_key: &'static str,
+        matches: impl Fn(&HidColl) -> bool,
+        read: impl FnMut(&HidColl) -> Option<DeviceStatus>,
+    ) {
+        if self.is_claimed(vid, pid) {
+            return;
+        }
+        let colls = self.find(vid, pid, matches);
+        for status in receiver_readings(&colls, legacy_key, drivers::sdi::container_of_interface, read) {
+            self.add(status, vid, pid);
+        }
+    }
+}
+
+/// Converts the receipt time kept by a driver cache to the dashboard's UTC clock.
+pub(crate) fn measurement_time(at: std::time::Instant) -> Option<u64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    Some(SystemTime::now().checked_sub(at.elapsed())?.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+fn receiver_id(path: &str, container: Option<String>) -> String {
+    if let Some(container) = container.filter(|id| !id.is_empty() && id != "{00000000-0000-0000-0000-000000000000}") {
+        return format!("container:{}", container.to_ascii_lowercase());
+    }
+    // Without a container, an interface path still distinguishes receivers at their current ports.
+    let path = path.trim_start_matches(r"\\?\");
+    let instance = path.rsplit_once("#{").map_or(path, |(instance, _)| instance);
+    format!("path:{}", instance.to_ascii_lowercase())
+}
+
+fn receiver_readings(
+    colls: &[HidColl],
+    legacy_key: &'static str,
+    container_of: impl Fn(&str) -> Option<String>,
+    mut read: impl FnMut(&HidColl) -> Option<DeviceStatus>,
+) -> Vec<DeviceStatus> {
+    let mut groups: BTreeMap<String, Vec<&HidColl>> = BTreeMap::new();
+    for c in colls {
+        groups.entry(receiver_id(&c.path, container_of(&c.path))).or_default().push(c);
+    }
+    let only_receiver = groups.len() == 1;
+    groups
+        .into_iter()
+        .filter_map(|(id, mut collections)| {
+            // Preserve the AJ179 driver's preference for the 0001 collection before FF01.
+            collections.sort_by_key(|c| (c.page(), c.usage(), c.path.as_str()));
+            let mut status = collections.into_iter().find_map(&mut read)?;
+            status.key = format!("{legacy_key}:{id}");
+            status.receiver = Some(HidReceiver { id, legacy_key, only_receiver });
+            Some(status)
+        })
+        .collect()
 }
 
 /// HKCU\Software\WirelessBattery\IgnoreDevices: "VID:PID" pairs (same setting as the original).
@@ -301,7 +511,30 @@ struct HidCache {
 /// driver may probe it blindly; the G435 driver owns it and reads it by itself, but only while
 /// its audio is silent (`colls_of`). The newer dongle (046D:0ADF) is handled by that driver
 /// through the normal chain.
-const NEVER_TOUCH: [(u16, u16); 1] = [(0x046D, 0x0ACB)];
+const NEVER_TOUCH: [(u16, u16); 1] = [drivers::logitech_g435::ACB_PRODUCT];
+
+fn quick_poll_context(
+    ids: &[(u16, u16)],
+    colls: Vec<HidColl>,
+    ignored: &[(u16, u16)],
+    poll_acb: impl FnOnce(&mut PollContext),
+) -> PollContext {
+    let colls = poll_collections(colls, ignored, |id| ids.contains(&id));
+    let mut ctx = PollContext { colls, ..Default::default() };
+    // The owner reads the protected dongle directly, even if the shared list is empty.
+    let acb = drivers::logitech_g435::ACB_PRODUCT;
+    if ids.contains(&acb) && !ignored.contains(&acb) {
+        poll_acb(&mut ctx);
+    }
+    ctx
+}
+
+fn poll_collections(colls: Vec<HidColl>, ignored: &[(u16, u16)], wanted: impl Fn((u16, u16)) -> bool) -> Vec<HidColl> {
+    colls.into_iter().filter(|c| {
+        let id = (c.vid, c.pid);
+        wanted(id) && !ignored.contains(&id) && !NEVER_TOUCH.contains(&id)
+    }).collect()
+}
 
 fn hid_collections(rescan: bool) -> Vec<HidColl> {
     let mut cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,6 +549,7 @@ fn hid_collections(rescan: bool) -> Vec<HidColl> {
     let colls: Vec<HidColl> = hid::enum_hid().into_iter().collect();
     *cache = Some(HidCache { at: std::time::Instant::now(), paths, colls: colls.clone() });
     crate::drivers::sdi::forget_containers();
+    crate::drivers::bluetooth::forget_paired();
     colls
 }
 
@@ -340,18 +574,19 @@ pub fn is_ignored(vid: u16, pid: u16) -> bool {
 /// behind a plugged-in receiver was switched on or woke up, which Windows does not report.
 /// Bluetooth, BLE and XInput are not touched.
 pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
-    let colls: Vec<HidColl> = hid_collections(false).into_iter().filter(|c| ids.contains(&(c.vid, c.pid)) && !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
-    if colls.is_empty() {
-        return Vec::new();
+    let mut ctx = quick_poll_context(ids, hid_collections(false), &ignored_devices(), drivers::logitech_g435::poll_acb);
+    if ctx.colls.is_empty() {
+        return ctx.out;
     }
-    let mut ctx = PollContext { colls, ..Default::default() };
     drivers::razer_blackshark_ps::poll_quick(&mut ctx); // cached; gate the audio before any mode switch
     drivers::sony_pulse3d::poll_quick(&mut ctx); // push-only; drains queued status reports
+    drivers::hyperx_flight2::poll(&mut ctx); // push-only; shows what its listener heard
     drivers::steam::poll_quick(&mut ctx); // short listen only; the full read waits for 0x43
     drivers::steelseries::poll(&mut ctx);
     drivers::logitech_g321::poll(&mut ctx);
+    drivers::logitech_g325::poll(&mut ctx);
     drivers::logitech_prox2::poll(&mut ctx);
-    drivers::logitech_g435::poll(&mut ctx);
+    drivers::logitech_g435::poll_adf(&mut ctx);
     drivers::logitech_g735::poll(&mut ctx);
     drivers::logitech_g533::poll(&mut ctx);
     drivers::astro::poll(&mut ctx);
@@ -382,49 +617,110 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
+    drivers::atk_hub::poll(&mut ctx);
+    drivers::gsky::poll(&mut ctx);
+    drivers::semico::poll(&mut ctx);
+    drivers::pulsar::poll(&mut ctx);
+    drivers::mchose_a5::poll(&mut ctx);
+    drivers::aula_x5::poll(&mut ctx);
+    drivers::glorious::poll(&mut ctx);
+    drivers::delux::poll(&mut ctx);
+    drivers::endorfy::poll(&mut ctx);
+    drivers::rog_azoth::poll(&mut ctx);
+    drivers::vgn_beiying::poll(&mut ctx);
+    drivers::barracuda_pro::poll(&mut ctx);
+    drivers::compx_misc::poll(&mut ctx);
+    drivers::coolermaster::poll(&mut ctx);
+    drivers::msi::poll(&mut ctx);
+    drivers::headsets_55::poll(&mut ctx);
+    drivers::switch_pro::poll(&mut ctx);
+    drivers::pslink::poll(&mut ctx);
+    drivers::royal_kludge::poll(&mut ctx);
+    drivers::moondrop::poll(&mut ctx);
+    drivers::poly::poll(&mut ctx);
+    drivers::alienware::poll(&mut ctx);
+    drivers::aw610m::poll(&mut ctx);
+    drivers::xiaomi_mouse::poll(&mut ctx);
+    drivers::turtle_beach::poll(&mut ctx);
+    drivers::crociris::poll(&mut ctx);
+    drivers::darkrim::poll(&mut ctx);
+    drivers::cherry::poll(&mut ctx);
+    drivers::cherry_m50::poll(&mut ctx);
+    drivers::rainy75v2::poll(&mut ctx);
+    drivers::aula_sc580::poll(&mut ctx);
+    drivers::aula_sc580se::poll(&mut ctx);
+    drivers::beitong::poll(&mut ctx);
+    drivers::bigbigwon::poll(&mut ctx);
+    drivers::finalmouse::poll(&mut ctx);
+    drivers::maono::poll(&mut ctx);
+    drivers::pressplay::poll(&mut ctx);
+    drivers::jbl_hidv1::poll(&mut ctx);
+    drivers::vgn_hub::poll(&mut ctx);
+    drivers::blackshark_v2hs::poll(&mut ctx);
+    drivers::atk_zero::poll(&mut ctx);
+    drivers::mad_g::poll(&mut ctx);
     drivers::compx::poll(&mut ctx);
     drivers::compx_extra::poll(&mut ctx);
     drivers::aula_mouse::poll(&mut ctx);
+    drivers::waizowl_ogm::poll(&mut ctx);
+    drivers::sxs_w910::poll(&mut ctx);
+    drivers::ulanzi::poll(&mut ctx);
     drivers::mchose_modern::poll(&mut ctx);
     drivers::ajazz_aj139::poll(&mut ctx);
     drivers::hyperx_core::poll(&mut ctx);
     drivers::areson::poll(&mut ctx);
     drivers::razer_nari::poll(&mut ctx);
     drivers::rog_pelta::poll(&mut ctx);
+    drivers::rog_strix_go::poll(&mut ctx);
+    drivers::bloody::poll(&mut ctx);
     drivers::atk_mercury::poll(&mut ctx);
+    drivers::atk_n9v2::poll(&mut ctx);
     drivers::rongyuan::poll(&mut ctx);
     drivers::mchose_v9::poll(&mut ctx);
     drivers::barracuda_chroma::poll(&mut ctx);
     drivers::barracuda_x::poll(&mut ctx);
     drivers::hyperx_cloud2::poll(&mut ctx);
     drivers::rawm::poll(&mut ctx);
-    drivers::rapoo::poll_quick(&mut ctx); // short passive listen only; the full read waits for report 07
+    drivers::rapoo::poll_quick(&mut ctx); // short listen; the full read waits for report 07, and the VT3SE is asked briefly
+    drivers::rapoo_v700::poll_quick(&mut ctx);
+    drivers::leobog_gm5_se::poll_quick(&mut ctx);
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
     drivers::zowie::poll(&mut ctx);
     drivers::nzxt::poll(&mut ctx);
-    drivers::keychron::poll(&mut ctx);
     drivers::keychron_nape::poll(&mut ctx);
+    drivers::keychron::poll(&mut ctx);
+    drivers::ikbc::poll(&mut ctx);
     drivers::via_dongle::poll(&mut ctx);
     drivers::hyperx_flight::poll(&mut ctx); // tested on hardware (PR #93); before hyperx_legacy
     drivers::hyperx_legacy::poll(&mut ctx);
+    drivers::hyperx_tio::poll(&mut ctx);
+    drivers::xiberia::poll(&mut ctx);
     drivers::drivercore::poll(&mut ctx);
     drivers::flydigi::poll(&mut ctx);
     drivers::gamesir::poll(&mut ctx);
+    drivers::gamesir_sapjoy::poll(&mut ctx);
     drivers::sinowealth::poll(&mut ctx);
     drivers::endgame_4k::poll(&mut ctx);
+    drivers::endgame_we::poll(&mut ctx);
+    drivers::hyperx_haste::poll(&mut ctx);
+    drivers::vaxee::poll(&mut ctx);
     drivers::mchose_glw::poll(&mut ctx);
+    drivers::mchose_qhw::poll_quick(&mut ctx);
     drivers::mchose_g3::poll(&mut ctx);
     drivers::ajazz_aj179::poll(&mut ctx);
     drivers::ajazz_8k::poll(&mut ctx);
+    drivers::ajazz_aj200p::poll(&mut ctx);
     drivers::aula_hub::poll(&mut ctx);
+    drivers::aula_hero::poll(&mut ctx);
     drivers::mchose_x9::poll(&mut ctx);
     drivers::mchose_v9pro2::poll(&mut ctx);
     drivers::piao::poll(&mut ctx);
     drivers::dareu::poll(&mut ctx);
     drivers::dareu_em901x::poll(&mut ctx);
     drivers::niceboy::poll(&mut ctx);
+    drivers::nuphy::poll(&mut ctx);
     drivers::raigor::poll(&mut ctx);
     drivers::fractal::poll(&mut ctx);
     drivers::audeze::poll(&mut ctx);
@@ -433,6 +729,13 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::rog_omni::poll(&mut ctx);
     drivers::machenike::poll(&mut ctx);
     drivers::eweadn_x23::poll(&mut ctx);
+    drivers::eweadn_s9::poll(&mut ctx);
+    drivers::mojhon::poll(&mut ctx);
+    drivers::vgn_kc2::poll(&mut ctx);
+    drivers::akko::poll(&mut ctx);
+    drivers::hecate::poll(&mut ctx);
+    drivers::eightbitdo::poll(&mut ctx);
+    drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
     ctx.out
@@ -470,6 +773,18 @@ pub fn missing_device(hw: Option<(u16, u16)>, hw_present: bool, grace_sec: u32, 
 pub fn hid_present(id: (u16, u16)) -> bool {
     let cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.as_ref().is_some_and(|c| c.colls.iter().any(|c| (c.vid, c.pid) == id))
+}
+
+/// Whether the hardware for a particular status was present in the latest enumeration.
+pub fn hid_device_present(status: &DeviceStatus) -> bool {
+    let Some(hw) = status.hw else { return false };
+    let Some(receiver) = &status.receiver else { return hid_present(hw) };
+    let cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.as_ref().is_some_and(|snapshot| {
+        snapshot.colls.iter().any(|c| {
+            (c.vid, c.pid) == hw && receiver_id(&c.path, drivers::sdi::container_of_interface(&c.path)) == receiver.id
+        })
+    })
 }
 
 /// Queries every supported device, enumerating them first. Blocking (a second or two); call from a
@@ -521,17 +836,15 @@ fn in_mta(f: impl FnOnce() -> Vec<DeviceStatus>) -> Vec<DeviceStatus> {
 }
 
 fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
-    let colls: Vec<HidColl> = colls.into_iter().filter(|c| !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
-    let mut ctx = PollContext { colls, ..Default::default() };
-    let ignored = ignored_devices();
-    if !ignored.is_empty() {
-        ctx.colls.retain(|c| !ignored.contains(&(c.vid, c.pid)));
-    }
+    let mut ctx = PollContext { colls: poll_collections(colls, &ignored_devices(), |_| true), ..Default::default() };
     // Vendor drivers first, generic fallbacks last (same order as the original chain).
     drivers::razer_blackshark_ps::poll(&mut ctx);
+    drivers::kraken_v4::poll(&mut ctx);
     drivers::sony_pulse3d::poll(&mut ctx);
+    drivers::hyperx_flight2::poll(&mut ctx);
     drivers::steelseries::poll(&mut ctx);
     drivers::logitech_g321::poll(&mut ctx);
+    drivers::logitech_g325::poll(&mut ctx);
     drivers::logitech_prox2::poll(&mut ctx);
     drivers::logitech_g435::poll(&mut ctx);
     drivers::logitech_g735::poll(&mut ctx);
@@ -564,16 +877,64 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
+    drivers::atk_hub::poll(&mut ctx);
+    drivers::gsky::poll(&mut ctx);
+    drivers::semico::poll(&mut ctx);
+    drivers::pulsar::poll(&mut ctx);
+    drivers::mchose_a5::poll(&mut ctx);
+    drivers::aula_x5::poll(&mut ctx);
+    drivers::glorious::poll(&mut ctx);
+    drivers::delux::poll(&mut ctx);
+    drivers::endorfy::poll(&mut ctx);
+    drivers::rog_azoth::poll(&mut ctx);
+    drivers::vgn_beiying::poll(&mut ctx);
+    drivers::barracuda_pro::poll(&mut ctx);
+    drivers::compx_misc::poll(&mut ctx);
+    drivers::coolermaster::poll(&mut ctx);
+    drivers::msi::poll(&mut ctx);
+    drivers::headsets_55::poll(&mut ctx);
+    drivers::switch_pro::poll(&mut ctx);
+    drivers::pslink::poll(&mut ctx);
+    drivers::royal_kludge::poll(&mut ctx);
+    drivers::moondrop::poll(&mut ctx);
+    drivers::poly::poll(&mut ctx);
+    drivers::alienware::poll(&mut ctx);
+    drivers::aw610m::poll(&mut ctx);
+    drivers::xiaomi_mouse::poll(&mut ctx);
+    drivers::turtle_beach::poll(&mut ctx);
+    drivers::crociris::poll(&mut ctx);
+    drivers::darkrim::poll(&mut ctx);
+    drivers::cherry::poll(&mut ctx);
+    drivers::cherry_m50::poll(&mut ctx);
+    drivers::rainy75v2::poll(&mut ctx);
+    drivers::aula_sc580::poll(&mut ctx);
+    drivers::aula_sc580se::poll(&mut ctx);
+    drivers::beitong::poll(&mut ctx);
+    drivers::bigbigwon::poll(&mut ctx);
+    drivers::finalmouse::poll(&mut ctx);
+    drivers::maono::poll(&mut ctx);
+    drivers::pressplay::poll(&mut ctx);
+    drivers::jbl_hidv1::poll(&mut ctx);
+    drivers::vgn_hub::poll(&mut ctx);
+    drivers::blackshark_v2hs::poll(&mut ctx);
+    drivers::atk_zero::poll(&mut ctx);
+    drivers::mad_g::poll(&mut ctx);
     drivers::compx::poll(&mut ctx);
     drivers::compx_extra::poll(&mut ctx);
     drivers::aula_mouse::poll(&mut ctx);
+    drivers::waizowl_ogm::poll(&mut ctx);
+    drivers::sxs_w910::poll(&mut ctx);
+    drivers::ulanzi::poll(&mut ctx);
     drivers::mchose_modern::poll(&mut ctx);
     drivers::ajazz_aj139::poll(&mut ctx);
     drivers::hyperx_core::poll(&mut ctx);
     drivers::areson::poll(&mut ctx);
     drivers::razer_nari::poll(&mut ctx);
     drivers::rog_pelta::poll(&mut ctx);
+    drivers::rog_strix_go::poll(&mut ctx);
+    drivers::bloody::poll(&mut ctx);
     drivers::atk_mercury::poll(&mut ctx);
+    drivers::atk_n9v2::poll(&mut ctx);
     drivers::rongyuan::poll(&mut ctx);
     drivers::mchose_v9::poll(&mut ctx);
     drivers::barracuda_chroma::poll(&mut ctx);
@@ -581,32 +942,45 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::hyperx_cloud2::poll(&mut ctx);
     drivers::rawm::poll(&mut ctx);
     drivers::rapoo::poll(&mut ctx);
+    drivers::rapoo_v700::poll(&mut ctx);
+    drivers::leobog_gm5_se::poll(&mut ctx);
     drivers::ninjutso::poll(&mut ctx);
     drivers::jabra::poll(&mut ctx);
     drivers::jbl_quantum800::poll(&mut ctx);
     drivers::zowie::poll(&mut ctx);
     drivers::nzxt::poll(&mut ctx);
-    drivers::keychron::poll(&mut ctx);
     drivers::keychron_nape::poll(&mut ctx);
+    drivers::keychron::poll(&mut ctx);
+    drivers::ikbc::poll(&mut ctx);
     drivers::via_dongle::poll(&mut ctx);
     drivers::hyperx_flight::poll(&mut ctx); // tested on hardware (PR #93); before hyperx_legacy
     drivers::hyperx_legacy::poll(&mut ctx);
+    drivers::hyperx_tio::poll(&mut ctx);
+    drivers::xiberia::poll(&mut ctx);
     drivers::drivercore::poll(&mut ctx);
     drivers::flydigi::poll(&mut ctx);
     drivers::gamesir::poll(&mut ctx);
+    drivers::gamesir_sapjoy::poll(&mut ctx);
     drivers::sinowealth::poll(&mut ctx);
     drivers::endgame_4k::poll(&mut ctx);
+    drivers::endgame_we::poll(&mut ctx);
+    drivers::hyperx_haste::poll(&mut ctx);
+    drivers::vaxee::poll(&mut ctx);
     drivers::mchose_glw::poll(&mut ctx);
+    drivers::mchose_qhw::poll(&mut ctx);
     drivers::mchose_g3::poll(&mut ctx);
     drivers::ajazz_aj179::poll(&mut ctx);
     drivers::ajazz_8k::poll(&mut ctx);
+    drivers::ajazz_aj200p::poll(&mut ctx);
     drivers::aula_hub::poll(&mut ctx);
+    drivers::aula_hero::poll(&mut ctx);
     drivers::mchose_x9::poll(&mut ctx);
     drivers::mchose_v9pro2::poll(&mut ctx);
     drivers::piao::poll(&mut ctx);
     drivers::dareu::poll(&mut ctx);
     drivers::dareu_em901x::poll(&mut ctx);
     drivers::niceboy::poll(&mut ctx);
+    drivers::nuphy::poll(&mut ctx);
     drivers::raigor::poll(&mut ctx);
     drivers::fractal::poll(&mut ctx);
     drivers::audeze::poll(&mut ctx);
@@ -615,11 +989,26 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::rog_omni::poll(&mut ctx);
     drivers::machenike::poll(&mut ctx);
     drivers::eweadn_x23::poll(&mut ctx);
+    drivers::eweadn_s9::poll(&mut ctx);
+    drivers::mojhon::poll(&mut ctx);
+    drivers::vgn_kc2::poll(&mut ctx);
+    drivers::akko::poll(&mut ctx);
+    drivers::hecate::poll(&mut ctx);
+    drivers::eightbitdo::poll(&mut ctx);
+    drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::steam::poll(&mut ctx); // listen-only; up to 5 s per live puck slot on a full read
+    drivers::moto_buds::poll(&mut ctx);
+    drivers::baseus::poll(&mut ctx);
+    drivers::bt_link::poll(&mut ctx);
+    drivers::gamesir_ble::poll(&mut ctx);
+    drivers::armorx::poll(&mut ctx);
+    drivers::beoplay_portal::poll(&mut ctx);
     drivers::airpods::poll(&mut ctx);
+    drivers::bluecaster::poll(&mut ctx);
     drivers::bluetooth::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
+    drivers::xbox_headset::poll(&mut ctx);
     drivers::xinput::poll(&mut ctx);
     ctx.out
 }
@@ -650,11 +1039,83 @@ mod missing_tests {
     const RX: Option<(u16, u16)> = Some((0x046D, 0xC543));
 
     #[test]
+    fn live_reading_gets_a_time_but_cached_and_asleep_readings_do_not_get_restamped() {
+        let mut ctx = PollContext::default();
+        ctx.add(DeviceStatus { percent: 70, ..Default::default() }, 1, 2);
+        ctx.add(DeviceStatus { percent: 70, measured_at: Some(42), ..Default::default() }, 1, 2);
+        ctx.add(DeviceStatus { percent: 70, asleep: true, ..Default::default() }, 1, 2);
+        ctx.add(DeviceStatus::default(), 1, 2);
+        assert!(ctx.out[0].measured_at.is_some());
+        assert_eq!(ctx.out[1].measured_at, Some(42));
+        assert_eq!(ctx.out[2].measured_at, None);
+        assert_eq!(ctx.out[3].measured_at, None);
+    }
+
+    #[test]
+    fn receiver_readings_follow_containers_when_enumeration_order_changes() {
+        let collection = |path: &str, usage_page| HidColl { path: path.into(), vid: 0x249A, pid: 0x5C2F, usage_page, ..Default::default() };
+        let mut colls = vec![collection("b-secondary", 0xff01), collection("a", 1), collection("b", 1)];
+        let container = |path: &str| Some(path[..1].to_string());
+        let read = |c: &HidColl| {
+            let percent = match c.path.as_str() {
+                "a" => 25,
+                "b" => 75,
+                _ => panic!("the preferred collection already replied"),
+            };
+            Some(DeviceStatus { percent, ..Default::default() })
+        };
+        let levels = |colls: &[HidColl]| {
+            receiver_readings(colls, "ajazz:5c2f", container, read)
+                .into_iter()
+                .map(|s| (s.key, s.percent, s.receiver.unwrap().only_receiver))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![("ajazz:5c2f:container:a".into(), 25, false), ("ajazz:5c2f:container:b".into(), 75, false)];
+        assert_eq!(levels(&colls), expected);
+        colls.reverse();
+        assert_eq!(levels(&colls), expected);
+        assert_eq!(levels(&colls[1..2]), vec![("ajazz:5c2f:container:a".into(), 25, true)]);
+
+        let readings = receiver_readings(&colls, "ajazz:5c2f", container, |c| (c.path == "a").then(|| read(c)).flatten());
+        assert_eq!(readings.len(), 1);
+        assert!(!readings[0].receiver.as_ref().unwrap().only_receiver);
+    }
+
+    #[test]
+    fn receiver_fallback_keeps_distinct_paths_separate() {
+        let colls = ["HID#port-a", "HID#port-b", "hid#port-a"].map(|path| HidColl { path: path.into(), ..Default::default() });
+        let readings = receiver_readings(&colls, "niceboy:fa02", |_| None, |_| Some(DeviceStatus::default()));
+        let keys: Vec<_> = readings.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["niceboy:fa02:path:hid#port-a", "niceboy:fa02:path:hid#port-b"]);
+    }
+
+    #[test]
     fn weaker_bud_is_shown() {
         let b = Buds { left: 80, right: 40, left_charging: false, right_charging: true, case: None };
         assert_eq!(b.weaker(), Some((40, true)));
         assert_eq!(Buds { left: -1, right: 70, ..Default::default() }.weaker(), Some((70, false)));
         assert_eq!(Buds { left: -1, right: -1, ..Default::default() }.weaker(), None);
+    }
+
+    #[test]
+    fn protected_quick_poll_runs_only_through_its_owner_when_requested() {
+        let acb = drivers::logitech_g435::ACB_PRODUCT;
+        let other = (0x046D, 0x0ADF);
+        let collections = [acb, other].map(|(vid, pid)| HidColl { vid, pid, ..Default::default() }).to_vec();
+        for ids in [vec![acb], vec![other, acb]] {
+            let ctx = quick_poll_context(&ids, collections.clone(), &[], |ctx| {
+                assert!(ctx.find(acb.0, acb.1, |_| true).is_empty());
+                ctx.add(DeviceStatus { hw: Some(acb), percent: 70, ..Default::default() }, acb.0, acb.1);
+            });
+            assert_eq!(ctx.colls.len(), ids.len() - 1);
+            assert_eq!(ctx.out.len(), 1);
+            assert_eq!(ctx.out[0].percent, 70);
+        }
+        let ignored = quick_poll_context(&[acb, other], collections.clone(), &[acb, other], |_| panic!("protected product was ignored"));
+        assert!(ignored.colls.is_empty() && ignored.out.is_empty());
+        let ctx = quick_poll_context(&[other], collections, &[], |_| panic!("protected product was not requested"));
+        assert_eq!(ctx.colls.len(), 1);
+        assert!(ctx.out.is_empty());
     }
 
     #[test]
@@ -672,6 +1133,14 @@ mod missing_tests {
     fn one_missed_answer_keeps_the_value_briefly() {
         assert_eq!(missing_device(RX, true, 0, 60, 150), Missing::Keep);
         assert_eq!(missing_device(RX, true, 0, 151, 150), Missing::Remove);
+    }
+
+    #[test]
+    fn sleeping_device_menu_labels_cached_charging_and_full_readings() {
+        for (percent, charging, full) in [(65, true, false), (100, false, true)] {
+            let status = DeviceStatus { percent, asleep: true, charging, full, ..Default::default() };
+            assert_eq!(status.charge_text(), format!("{percent}%, {}", crate::i18n::tr("asleep, last known level")));
+        }
     }
 
     #[test]

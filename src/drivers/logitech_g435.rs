@@ -6,8 +6,9 @@
 //! github.com/portyporty/g435-battery-percentage, a tray app made from a capture on this headset),
 //! as also used by TaskbarVitals (GPL-3.0, github.com/symNistaken/TaskbarVitals,
 //! src/drivers/logitech_g435_0adf.cpp, where it was checked on hardware that a read does not
-//! interrupt audio or the microphone); implemented here from those facts. Read every 5 minutes;
-//! no reply means the headset is off or out of range.
+//! interrupt audio or the microphone); implemented here from those facts. Read every minute while
+//! the headset answers, so charging shows up promptly; no reply means the headset is off or out of
+//! range, and those reads back off to 15 minutes so they do not keep a sleeping headset awake.
 //!
 //! `046D:0ACB` (older dongle): no CRC framing and no FF00 collection - the battery is readable
 //! only through the dongle's bootloader bridge on the vendor collection FFC0, report 6: enter
@@ -20,32 +21,59 @@
 //! later. GET_BATTERY is never a session's first command: dongles still in "remote mode 0"
 //! answer it with a junk voltage, and the reference reports the dongle hanging outright unless a
 //! wireless command went first - the connect status runs first, and the mode is switched to 1
-//! only when the first battery answer is implausible. Read at most every 15 minutes, like the
-//! reference. The dongle stays hidden from the rest of the driver chain (NEVER_TOUCH in
-//! device.rs); it is reached through `device::colls_of`, which is what keeps other drivers from
-//! probing it.
-use std::sync::{Mutex, OnceLock};
+//! only when the first battery answer is implausible. Read at most every minute while the headset
+//! answers and audio is silent; when it is off, back off to 15 minutes. The dongle stays hidden
+//! from the rest of the driver chain (NEVER_TOUCH in device.rs); it is reached through
+//! `device::colls_of`, which is what keeps other drivers from probing it. The known protocols
+//! report voltage but no verified charging state. A clear rise can be shown as an estimate.
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{HidColl, HidDev};
+use crate::hid::{HidColl, HidDev, WriteStatus};
 use crate::util::Deadline;
 
 const VID: u16 = 0x046D;
 const PID_ADF: u16 = 0x0ADF;
 const PID_ACB: u16 = 0x0ACB;
+pub(crate) const ACB_PRODUCT: (u16, u16) = (VID, PID_ACB);
 const CAT_OTA: u8 = 0x06;
 const CAT_WIRELESS: u8 = 0x0E;
 const GET_MODE: u8 = 0xE0;
 const SET_MODE: u8 = 0xE1;
-const QUERY_EVERY: Duration = Duration::from_secs(5 * 60);
+/// An answering headset's battery level is read at most once per minute.
+const QUERY_EVERY: Duration = Duration::from_secs(60);
+const ACB_QUERY_EVERY: Duration = QUERY_EVERY;
 /// A headset that does not answer is left alone for this long. Polling it every minute kept a
-/// sleeping G435 awake (#399), so "off" now means a real backoff. The older dongle uses the same
-/// interval, and each of its sessions there costs its audio ~0.6 s.
-const ACB_QUERY_EVERY: Duration = Duration::from_secs(15 * 60);
-const OFF_QUERY_EVERY: Duration = ACB_QUERY_EVERY;
+/// sleeping G435 awake (#399), so "off" now means a real backoff.
+const OFF_QUERY_EVERY: Duration = Duration::from_secs(15 * 60);
 /// After a read blocked by audio (or a failed one) the next try waits at least this long.
 const ACB_RETRY: Duration = Duration::from_secs(60);
+const MIN_RISE_MV: i32 = 10;
+const MAX_CHARGE_SAMPLE_GAP: Duration = Duration::from_secs(3 * 60);
+
+#[derive(Default)]
+struct ChargeEstimate {
+    last: Option<(Instant, i32)>,
+    estimated_at: Option<Instant>,
+}
+
+impl ChargeEstimate {
+    fn observe(&mut self, at: Instant, mv: i32) {
+        let previous = self.last.replace((at, mv));
+        let Some((before, previous_mv)) = previous else { return };
+        let rise = mv - previous_mv;
+        if at.saturating_duration_since(before) >= MAX_CHARGE_SAMPLE_GAP || rise <= -MIN_RISE_MV {
+            self.estimated_at = None;
+        } else if rise >= MIN_RISE_MV {
+            self.estimated_at = Some(at);
+        }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.estimated_at.is_some_and(|at| now.saturating_duration_since(at) < MAX_CHARGE_SAMPLE_GAP)
+    }
+}
 
 /// Session init from the capture (OTA IOCTL_READ_MAX_LEN, sequence 1 inside).
 const SESSION_INIT: [u8; 19] = [0x50, 0x41, 0x06, 0x01, 0x0D, 0x00, 0x25, 0x34, 0x12, 0x5A, 0x5A, 0x01, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00];
@@ -117,6 +145,15 @@ pub fn poll(ctx: &mut PollContext) {
     poll_acb(ctx);
 }
 
+fn battery_status(base: DeviceStatus, mv: i32, measured_at: Option<u64>) -> DeviceStatus {
+    DeviceStatus {
+        percent: percent(mv),
+        measured_at,
+        millivolts: mv,
+        ..base
+    }
+}
+
 // =========================== newer dongle: 046D:0ADF ===========================
 
 /// Sends one frame (report id 0 first) and reads for `wait_ms`; with `want_mv`, stops at a battery reply.
@@ -163,33 +200,43 @@ fn read_mv(c: &HidColl) -> Option<Option<i32>> {
     Some(steps.flatten())
 }
 
-#[derive(Clone, Copy)]
-struct Last {
-    at: Instant,
+#[derive(Default)]
+struct AdfState {
+    at: Option<Instant>,
     mv: Option<i32>,
+    charge: ChargeEstimate,
 }
 
-static LAST: Mutex<Option<Last>> = Mutex::new(None);
+static LAST_ADF: LazyLock<Mutex<AdfState>> = LazyLock::new(|| Mutex::new(AdfState::default()));
 
-fn poll_adf(ctx: &mut PollContext) {
+pub(crate) fn poll_adf(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID_ADF) {
         return;
     }
     let colls = ctx.find(VID, PID_ADF, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.in_len() == 65 && c.out_len() == 65);
+    let mut state = LAST_ADF.lock().unwrap_or_else(|e| e.into_inner());
     if colls.is_empty() {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *state = AdfState::default();
         return;
     }
-    let cached = *LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = cached.filter(|l| l.at.elapsed() < if l.mv.is_some() { QUERY_EVERY } else { OFF_QUERY_EVERY });
-    let mv = match fresh {
-        Some(l) => l.mv,
-        None => {
-            let Some(mv) = colls.iter().find_map(read_mv) else { return };
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Last { at: Instant::now(), mv });
-            mv
+    let interval = if state.mv.is_some() { QUERY_EVERY } else { OFF_QUERY_EVERY };
+    if !state.at.is_some_and(|at| at.elapsed() < interval) {
+        let Some(mv) = colls.iter().find_map(read_mv) else {
+            state.charge = ChargeEstimate::default();
+            return;
+        };
+        let at = Instant::now();
+        state.at = Some(at);
+        state.mv = mv;
+        if let Some(mv) = mv {
+            state.charge.observe(at, mv);
+        } else {
+            state.charge = ChargeEstimate::default();
         }
-    };
+    }
+    let (mv, measured_at, charging_estimated) =
+        (state.mv, state.at.and_then(crate::device::measurement_time), state.charge.active(Instant::now()));
+    drop(state);
     let base = DeviceStatus {
         key: "g435:0adf".into(),
         name: "Logitech G435".into(),
@@ -197,10 +244,11 @@ fn poll_adf(ctx: &mut PollContext) {
         via: "2.4 GHz receiver".into(),
         hw: Some((VID, PID_ADF)),
         grace_sec: 60,
+        charging_estimated,
         ..Default::default()
     };
     let s = match mv {
-        Some(mv) => DeviceStatus { percent: percent(mv), millivolts: mv, ..base },
+        Some(mv) => battery_status(base, mv, measured_at),
         None => DeviceStatus { connected: false, ..base },
     };
     ctx.add(s, VID, PID_ADF);
@@ -225,24 +273,30 @@ fn bridge_report(len: usize, body: &[u8]) -> Option<Vec<u8>> {
     Some(report)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeResult {
+    NotSent,
+    Unconfirmed,
+    Confirmed,
+}
+
 /// One bridge message on report 6, then the 06 5A / 06 FE acknowledgement from the input pipe.
-fn bridge_msg(d: &HidDev, body: &[u8]) -> bool {
-    let Some(out) = bridge_report(d.coll().out_len() as usize, body) else { return false };
+fn bridge_msg(d: &HidDev, body: &[u8]) -> BridgeResult {
+    let Some(out) = bridge_report(d.coll().out_len() as usize, body) else { return BridgeResult::NotSent };
     d.flush();
-    if !d.write(&out) {
-        return false;
+    match d.write_status(&out, 500) {
+        WriteStatus::NotSent => return BridgeResult::NotSent,
+        WriteStatus::Unconfirmed => return BridgeResult::Unconfirmed,
+        WriteStatus::Complete => {}
     }
     let end = Deadline::in_ms(900);
     while !end.passed() {
-        if let Some(r) = d.read(end.left_ms())
-            && r.len() >= 2
-            && r[0] == 0x06
-            && (r[1] == 0x5A || r[1] == 0xFE)
-        {
-            return true;
+        let Some(r) = d.read(end.left_ms()) else { break };
+        if r.len() >= 2 && r[0] == 0x06 && (r[1] == 0x5A || r[1] == 0xFE) {
+            return BridgeResult::Confirmed;
         }
     }
-    false
+    BridgeResult::Unconfirmed
 }
 
 /// A "PA" command to the headset's radio chip, wrapped for the bridge.
@@ -250,7 +304,7 @@ fn bridge_pa(d: &HidDev, cmd: &[u8]) -> bool {
     let len = cmd.len() as u16;
     let mut body = vec![0x04, 0x03, len as u8, (len >> 8) as u8];
     body.extend_from_slice(cmd);
-    bridge_msg(d, &body)
+    bridge_msg(d, &body) == BridgeResult::Confirmed
 }
 
 /// The bridge parks replies in feature report 6; FF in byte 1 means "nothing yet".
@@ -307,9 +361,26 @@ fn acb_battery(d: &HidDev) -> Option<i32> {
     }
 }
 
-/// One bridge conversation, without enter/leave. Some(Some(mv)) = level read, Some(None) = the
-/// headset is off (its connect status answers 0), None = no usable answer.
-fn acb_session(d: &HidDev) -> Option<Option<i32>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcbLink {
+    Offline,
+    Online(Option<i32>),
+}
+
+fn acb_parse_connection(f: &[u8]) -> Option<bool> {
+    // Feature report 6 ends with the valid payload length. Do not read padding as E3=0.
+    let len = usize::from(*f.get(63)?);
+    let payload = f.get(1..63)?.get(..len)?;
+    let i = find(payload, &[0x02, 0x00, 0xE3])?;
+    match payload.get(i + 3)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// One bridge conversation, without enter/leave. No usable connect reply leaves the link unknown.
+fn acb_session(d: &HidDev) -> Option<AcbLink> {
     // Connect status first: GET_BATTERY must not be the first command (see module doc).
     if !bridge_pa(d, &PA_CONNECT) {
         return None;
@@ -317,59 +388,72 @@ fn acb_session(d: &HidDev) -> Option<Option<i32>> {
     let end = Deadline::in_ms(1500);
     let connected = loop {
         let f = bridge_frame(d, end.left_ms() as u64)?;
-        if let Some(i) = find(&f, &[0x02, 0x00, 0xE3]) {
-            break f.get(i + 3).copied().unwrap_or(0) != 0;
+        if let Some(connected) = acb_parse_connection(&f) {
+            break connected;
         }
         if end.passed() {
             return None;
         }
     };
     bridge_drain(d, 4);
-    if !connected {
-        return Some(None);
+    if connected {
+        Some(AcbLink::Online(acb_read_battery(d)))
+    } else {
+        Some(AcbLink::Offline)
     }
+}
+
+fn acb_read_battery(d: &HidDev) -> Option<i32> {
     if !bridge_pa(d, &PA_BATTERY) {
         return None;
     }
-    let mv = acb_battery(d);
-    let mv = match mv {
-        Some(mv) => Some(mv),
-        None => {
-            if !bridge_pa(d, &PA_SET_MODE) {
-                return None;
-            }
-            bridge_drain(d, 2);
-            if !bridge_pa(d, &PA_BATTERY_2) {
-                return None;
-            }
-            acb_battery(d)
+    acb_battery(d).or_else(|| {
+        if !bridge_pa(d, &PA_SET_MODE) {
+            return None;
         }
-    };
-    mv.map(Some)
+        bridge_drain(d, 2);
+        if !bridge_pa(d, &PA_BATTERY_2) {
+            return None;
+        }
+        acb_battery(d)
+    })
 }
 
 /// Runs one bridge session and always leaves the bridge afterwards: while it is up, the dongle's
 /// audio is dead. If leaving fails, it is retried on a fresh handle - a stuck bridge would cost
 /// the user their audio until replug.
-fn acb_read(c: &HidColl) -> Option<Option<i32>> {
+fn acb_read(c: &HidColl) -> Option<AcbLink> {
     let d = HidDev::open(c)?;
-    if !bridge_msg(&d, &ENTER) {
-        dbg("enter: no ack");
-        return None;
-    }
-    let res = acb_session(&d);
-    if !bridge_msg(&d, &LEAVE) {
-        dbg("leave: no ack, retrying");
-        for _ in 0..2 {
-            crate::util::sleep_ms(150);
-            if let Some(d2) = HidDev::open(c)
-                && bridge_msg(&d2, &LEAVE)
-            {
-                break;
+    finish_bridge_session(
+        bridge_msg(&d, &ENTER),
+        || acb_session(&d),
+        |attempt| {
+            if attempt == 0 {
+                return bridge_msg(&d, &LEAVE) == BridgeResult::Confirmed;
             }
+            crate::util::sleep_ms(150);
+            HidDev::open(c).is_some_and(|d| bridge_msg(&d, &LEAVE) == BridgeResult::Confirmed)
+        },
+    )
+}
+
+fn finish_bridge_session(
+    entered: BridgeResult,
+    read: impl FnOnce() -> Option<AcbLink>,
+    mut leave: impl FnMut(usize) -> bool,
+) -> Option<AcbLink> {
+    let result = match entered {
+        BridgeResult::NotSent => return None,
+        BridgeResult::Unconfirmed => {
+            dbg("enter: no ack, restoring audio");
+            None
         }
+        BridgeResult::Confirmed => read(),
+    };
+    if !(0..3).any(&mut leave) {
+        dbg("leave: no ack after recovery attempts");
     }
-    res
+    result
 }
 
 // ---- the audio gate: never cut a stream that is actually flowing ---------------------------
@@ -382,70 +466,113 @@ fn audio_busy() -> bool {
 
 // ---- poll for the older dongle -------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct LastAcb {
-    at: Instant,
-    /// Some(Some(mv)) = level, Some(None) = headset off, None = unknown (audio was flowing, or
-    /// no answer) - the last known level keeps showing while audio flows.
-    mv: Option<Option<i32>>,
+#[derive(Default)]
+struct AcbState {
+    connected: Option<bool>,
+    battery: Option<(i32, u64)>,
+    next_attempt: Option<Instant>,
+    charge: ChargeEstimate,
 }
 
-static LAST_ACB: Mutex<Option<LastAcb>> = Mutex::new(None);
-
-fn poll_acb(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID_ACB) || crate::device::is_ignored(VID, PID_ACB) {
-        return;
+impl AcbState {
+    fn poll(&mut self, now: impl Fn() -> Instant, audio_busy: impl FnOnce() -> bool, read: impl FnOnce() -> Option<AcbLink>) {
+        if self.next_attempt.is_some_and(|due| now() < due) {
+            return;
+        }
+        if audio_busy() {
+            // Skipping the bridge is not a new offline observation.
+            self.next_attempt = Some(now() + ACB_RETRY);
+            dbg("read deferred: audio busy or unavailable");
+            return;
+        }
+        let reply = read();
+        let at = now();
+        let interval = match reply {
+            Some(AcbLink::Offline) => {
+                dbg("read: headset off");
+                self.connected = Some(false);
+                self.battery = None;
+                self.charge = ChargeEstimate::default();
+                OFF_QUERY_EVERY
+            }
+            Some(AcbLink::Online(mv)) => {
+                self.connected = Some(true);
+                if let Some(mv) = mv {
+                    dbg(&format!("read: {mv} mV, {}%", percent(mv)));
+                    self.battery = Some((mv, crate::history::now_secs()));
+                    self.charge.observe(at, mv);
+                    ACB_QUERY_EVERY
+                } else {
+                    dbg("read: headset connected, no battery answer");
+                    self.charge = ChargeEstimate::default();
+                    ACB_RETRY
+                }
+            }
+            None => {
+                dbg("read: no connect answer");
+                self.charge = ChargeEstimate::default();
+                ACB_RETRY
+            }
+        };
+        self.next_attempt = Some(at + interval);
     }
-    let colls: Vec<HidColl> = crate::device::colls_of(VID, PID_ACB).into_iter().filter(|c| c.page() == 0xFFC0 && c.feat_len() >= 64).collect();
-    if colls.is_empty() {
-        *LAST_ACB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+    fn status(&self) -> DeviceStatus {
+        let base = DeviceStatus {
+            key: "g435:0acb".into(),
+            name: "Logitech G435".into(),
+            kind: DeviceKind::Headset,
+            via: "2.4 GHz receiver".into(),
+            hw: Some((VID, PID_ACB)),
+            grace_sec: 60,
+            connected: self.connected.unwrap_or(true),
+            charging_estimated: self.charge.active(Instant::now()),
+            ..Default::default()
+        };
+        match self.battery {
+            Some((mv, at)) => battery_status(base, mv, Some(at)),
+            None => base,
+        }
+    }
+}
+
+struct AcbCache {
+    paths: Vec<String>,
+    state: AcbState,
+}
+
+impl AcbCache {
+    fn state_for<'a>(cache: &'a mut Option<Self>, colls: &[HidColl]) -> Option<&'a mut AcbState> {
+        if colls.is_empty() {
+            *cache = None;
+            return None;
+        }
+        if !cache.as_ref().is_some_and(|old| old.paths.iter().eq(colls.iter().map(|c| &c.path))) {
+            *cache = Some(Self {
+                paths: colls.iter().map(|c| c.path.clone()).collect(),
+                state: AcbState::default(),
+            });
+        }
+        cache.as_mut().map(|cache| &mut cache.state)
+    }
+}
+
+static LAST_ACB: Mutex<Option<AcbCache>> = Mutex::new(None);
+
+pub(crate) fn poll_acb(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, PID_ACB) || crate::device::is_ignored(VID, PID_ACB) {
         return;
     }
     // The lock spans the gate and the session: the dongle must never serve two sessions at once
     // (full and quick poll can run on two threads).
     let mut guard = LAST_ACB.lock().unwrap_or_else(|e| e.into_inner());
-    let cached = *guard;
-    let fresh = cached.filter(|l| {
-        l.at.elapsed()
-            < match l.mv {
-                Some(Some(_)) => ACB_QUERY_EVERY,
-                _ => ACB_RETRY,
-            }
-    });
-    let mv = match fresh {
-        Some(l) => l.mv,
-        None => {
-            let mv = if audio_busy() {
-                cached.map(|l| l.mv).unwrap_or(None)
-            } else {
-                let mv = colls.iter().find_map(acb_read);
-                match mv {
-                    Some(Some(mv)) => dbg(&format!("read: {mv} mV, {}%", percent(mv))),
-                    Some(None) => dbg("read: headset off"),
-                    None => dbg("read: no answer"),
-                }
-                mv
-            };
-            *guard = Some(LastAcb { at: Instant::now(), mv });
-            mv
-        }
-    };
+    let mut colls: Vec<HidColl> = crate::device::colls_of(VID, PID_ACB).into_iter().filter(|c| c.page() == 0xFFC0 && c.feat_len() >= 64).collect();
+    colls.sort_by(|a, b| a.path.cmp(&b.path));
+    let Some(state) = AcbCache::state_for(&mut guard, &colls) else { return };
+    state.poll(Instant::now, audio_busy, || colls.iter().find_map(acb_read));
+    let status = state.status();
     drop(guard);
-    let base = DeviceStatus {
-        key: "g435:0acb".into(),
-        name: "Logitech G435".into(),
-        kind: DeviceKind::Headset,
-        via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID_ACB)),
-        grace_sec: 60,
-        ..Default::default()
-    };
-    let s = match mv {
-        Some(Some(mv)) => DeviceStatus { percent: percent(mv), millivolts: mv, ..base },
-        Some(None) => DeviceStatus { connected: false, ..base },
-        None => base,
-    };
-    ctx.add(s, VID, PID_ACB);
+    ctx.add(status, VID, PID_ACB);
 }
 
 #[cfg(test)]
@@ -453,11 +580,171 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unconfirmed_entry_always_tries_to_restore_audio_with_bounded_retries() {
+        let mut attempts = Vec::new();
+        let result = finish_bridge_session(
+            BridgeResult::Unconfirmed,
+            || panic!("cannot read without a confirmed entry"),
+            |attempt| {
+                attempts.push(attempt);
+                false
+            },
+        );
+        assert_eq!(result, None);
+        assert_eq!(attempts, [0, 1, 2]);
+    }
+
+    #[test]
+    fn cleanup_runs_after_a_confirmed_entry_but_not_if_entry_was_never_sent() {
+        assert_eq!(finish_bridge_session(BridgeResult::NotSent, || panic!("not entered"), |_| panic!("not entered")), None);
+        let mut attempts = Vec::new();
+        let result = finish_bridge_session(BridgeResult::Confirmed, || Some(AcbLink::Online(None)), |attempt| {
+            attempts.push(attempt);
+            attempt == 1
+        });
+        assert_eq!(result, Some(AcbLink::Online(None)));
+        assert_eq!(attempts, [0, 1]);
+    }
+
+    #[test]
     fn bridge_report_checks_output_capacity() {
         assert_eq!(bridge_report(0, &[]), None);
         assert_eq!(bridge_report(2, &[1, 2]), None);
         assert_eq!(bridge_report(3, &[1, 2]), Some(vec![6, 1, 2]));
         assert_eq!(bridge_report(5, &[1, 2]), Some(vec![6, 1, 2, 0, 0]));
+    }
+
+    #[test]
+    fn offline_audio_deferral_retries_without_extending_the_offline_backoff() {
+        let now = Instant::now();
+        let mut state = AcbState::default();
+        state.poll(|| now, || false, || Some(AcbLink::Offline));
+        assert!(!state.status().connected);
+
+        let due = now + OFF_QUERY_EVERY;
+        state.poll(|| due - Duration::from_secs(1), || panic!("still in offline backoff"), || panic!("too early"));
+        state.poll(|| due, || true, || panic!("audio busy or unavailable"));
+        assert!(!state.status().connected);
+
+        let retry = due + ACB_RETRY;
+        state.poll(|| retry - Duration::from_secs(10), || panic!("still in retry backoff"), || panic!("too early"));
+        state.poll(|| retry, || false, || Some(AcbLink::Online(None)));
+        let status = state.status();
+        assert!(status.connected);
+        assert_eq!(status.percent, -1);
+        assert_eq!(status.measured_at, None);
+
+        state.poll(|| retry, || panic!("second poll at the same time"), || panic!("duplicate session"));
+        state.poll(|| retry + ACB_RETRY, || false, || Some(AcbLink::Online(Some(4050))));
+        let status = state.status();
+        assert!(status.connected);
+        assert_eq!(status.percent, 85);
+
+        let measured_at = status.measured_at;
+        assert!(measured_at.is_some());
+        let next = retry + ACB_RETRY + ACB_QUERY_EVERY;
+        state.poll(|| next, || true, || panic!("audio busy or unavailable"));
+        assert_eq!(state.status().measured_at, measured_at);
+    }
+
+    #[test]
+    fn transport_failure_does_not_confirm_a_connection_or_renew_the_offline_backoff() {
+        let now = Instant::now();
+        let mut state = AcbState::default();
+        state.poll(|| now, || false, || None);
+        assert_eq!(state.status().percent, -1);
+
+        let offline_at = now + ACB_RETRY;
+        state.poll(|| offline_at, || false, || Some(AcbLink::Offline));
+        let next = offline_at + OFF_QUERY_EVERY;
+        state.poll(|| next, || false, || None);
+        assert!(!state.status().connected);
+        state.poll(|| next + ACB_RETRY, || false, || Some(AcbLink::Online(Some(3900))));
+        assert!(state.status().connected);
+    }
+
+    #[test]
+    fn missing_or_replaced_receiver_invalidates_the_acb_cache() {
+        let now = Instant::now();
+        let mut state = None;
+        let original = [HidColl { path: "original".into(), ..Default::default() }];
+        let replacement = [HidColl { path: "replacement".into(), ..Default::default() }];
+
+        AcbCache::state_for(&mut state, &original).unwrap().poll(|| now, || false, || Some(AcbLink::Offline));
+        assert!(!AcbCache::state_for(&mut state, &original).unwrap().status().connected);
+        let new = AcbCache::state_for(&mut state, &replacement).unwrap();
+        assert!(new.status().measured_at.is_none());
+        new.poll(|| now, || false, || Some(AcbLink::Online(Some(3900))));
+        assert!(new.status().connected);
+
+        assert!(AcbCache::state_for(&mut state, &[]).is_none());
+        assert!(AcbCache::state_for(&mut state, &replacement).unwrap().status().measured_at.is_none());
+    }
+
+    #[test]
+    fn g435_voltage_samples_do_not_report_charging_or_external_power() {
+        for pid in [PID_ACB, PID_ADF] {
+            let base = DeviceStatus { hw: Some((VID, pid)), ..Default::default() };
+            // A single rebound, a cached value, a continued rise, and 100% after a long gap.
+            for (at, mv) in [(60, 3900), (120, 3904), (120, 3904), (180, 3920), (1800, 4200)] {
+                let status = battery_status(base.clone(), mv, Some(at));
+                assert_eq!(status.millivolts, mv);
+                assert_eq!(status.percent, percent(mv));
+                assert_eq!(status.measured_at, Some(at));
+                assert!(!status.charging);
+                assert!(!status.is_charging_estimated());
+                assert!(!status.is_full());
+                assert!(!status.status_text().contains('⚡'));
+            }
+        }
+    }
+
+    #[test]
+    fn charge_estimate_uses_one_rise_of_at_least_ten_millivolts() {
+        let now = Instant::now();
+        let mut estimate = ChargeEstimate::default();
+        for (minute, mv, active) in [(0, 3900, false), (1, 3904, false), (2, 3913, false), (3, 3923, true), (4, 3923, true), (5, 3913, false)] {
+            let at = now + minute * QUERY_EVERY;
+            estimate.observe(at, mv);
+            assert_eq!(estimate.active(at), active);
+        }
+    }
+
+    #[test]
+    fn charge_estimate_expires_without_new_evidence_and_does_not_span_a_long_gap() {
+        let start = Instant::now();
+        let mut estimate = ChargeEstimate::default();
+        estimate.observe(start, 3900);
+        let before_gap = start + QUERY_EVERY;
+        estimate.observe(before_gap, 3912);
+        assert!(estimate.active(before_gap));
+        let after_gap = before_gap + MAX_CHARGE_SAMPLE_GAP;
+        estimate.observe(after_gap, 3932);
+        assert!(!estimate.active(after_gap));
+
+        let rise_at = after_gap + QUERY_EVERY;
+        estimate.observe(rise_at, 4200);
+        assert!(estimate.active(rise_at));
+        assert!(estimate.active(rise_at + QUERY_EVERY));
+        assert!(!estimate.active(rise_at + MAX_CHARGE_SAMPLE_GAP));
+    }
+
+    #[test]
+    fn acb_disconnect_or_missing_battery_reply_resets_the_charge_estimate() {
+        let start = Instant::now();
+        for reply in [Some(AcbLink::Offline), Some(AcbLink::Online(None)), None] {
+            let mut state = AcbState::default();
+            state.poll(|| start, || false, || Some(AcbLink::Online(Some(3900))));
+            state.poll(|| start + ACB_QUERY_EVERY, || false, || Some(AcbLink::Online(Some(3910))));
+            let status = state.status();
+            assert!(status.is_charging_estimated());
+            assert!(status.status_text().contains('⚡'));
+            assert!(!status.charging);
+            assert!(!status.is_full());
+
+            state.poll(|| start + 2 * ACB_QUERY_EVERY, || false, || reply);
+            assert!(!state.status().is_charging_estimated());
+        }
     }
 
     #[test]
@@ -496,8 +783,20 @@ mod tests {
         let real = [0x06u8, 0x50, 0x49, 0x01, 0xC3, 0xBC, 0xFB, 0x17, 0x02, 0x07, 0x00, 0x06, 0x84, 0x00, 0xD2, 0x0F, 0x00, 0x00];
         assert_eq!(acb_parse_mv(&real), Some(4050));
         assert_eq!(percent(4050), 85);
-        let status = [0x06u8, 0x50, 0x49, 0x0E, 0xC2, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0xE3, 0x01];
-        let i = find(&status, &[0x02, 0x00, 0xE3]).unwrap();
-        assert_eq!(status[i + 3], 1);
+    }
+
+    #[test]
+    fn acb_connection_ignores_padding_after_a_truncated_reply() {
+        let mut status = [0; 64];
+        status[..13].copy_from_slice(&[0x06, 0x50, 0x49, 0x0E, 0xC2, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0xE3, 0x01]);
+        status[63] = 12;
+        assert_eq!(acb_parse_connection(&status), Some(true));
+        status[12] = 0;
+        assert_eq!(acb_parse_connection(&status), Some(false));
+        status[63] = 11;
+        assert_eq!(acb_parse_connection(&status), None);
+        status[63] = 12;
+        status[12] = 0xFF;
+        assert_eq!(acb_parse_connection(&status), None);
     }
 }

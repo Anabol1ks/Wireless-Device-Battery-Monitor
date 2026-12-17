@@ -71,7 +71,7 @@ pub fn parse(r: &[u8]) -> Option<Reading> {
     })
 }
 
-fn query(c: &HidColl) -> Option<Reading> {
+pub(crate) fn query(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open_feature_only(c)?;
     for attempt in 0..2 {
         if !d.set_feature(&QUERY) {
